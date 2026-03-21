@@ -27,9 +27,8 @@ module nft_app::nft {
 
     // ── Constants ─────────────────────────────────────────────────────────────
 
-    /// Returned when burn is called but ctx.sender is not the kiosk owner.
-    /// (Enforced upstream by the kiosk borrow pattern — see mint.move.)
-    const ENotOwner: u64 = 0;
+
+    // ── Constants ─────────────────────────────────────────────────────────────
 
     // ── One-Time Witness ──────────────────────────────────────────────────────
 
@@ -131,7 +130,7 @@ module nft_app::nft {
     /// out of the Kiosk using kiosk::take (which requires KioskOwnerCap).
     /// Never expose this as an entry function — callers must prove
     /// ownership via the kiosk ownership pattern in mint.move.
-    public(package) fun burn(nft: SuiNFT, ctx: &mut TxContext) {
+    public(package) fun burn(nft: SuiNFT, ctx: &TxContext) {
         let owner = tx_context::sender(ctx);
         let nft_id = object::uid_to_address(&nft.id);
 

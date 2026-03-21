@@ -47,7 +47,7 @@ module nft_app::mint {
     const MIST_PER_SUI: u64 = 1_000_000_000;
 
     /// Maximum mint fee: 10,000 SUI (sanity guard against admin mistakes)
-    const MAX_MINT_FEE: u64 = 10_000 * 1_000_000_000;
+    const MAX_MINT_FEE: u64 = 10_000 * MIST_PER_SUI;
 
     /// Maximum royalty: 50% (5000 bps)
     const MAX_ROYALTY_BPS: u16 = 5000;
@@ -141,6 +141,7 @@ module nft_app::mint {
     ///  3. Pass a reference to the shared TransferPolicy<SuiNFT>.
     ///
     /// Any overpayment is returned to tx.sender as a new Coin<SUI>.
+    #[allow(lint(self_transfer))]
     public fun mint_to_kiosk(
         config:        &mut MintConfig,
         payment:       Coin<SUI>,
@@ -191,7 +192,7 @@ module nft_app::mint {
         events::emit_minted(
             nft_id,
             object::uid_to_address(&config.id),
-            *std::string::bytes(&config.name),  // reuse config name
+            config.name,  // reuse config name
             tx_context::sender(ctx),
             config.mint_fee,
             tx_context::epoch(ctx),
@@ -298,7 +299,7 @@ module nft_app::mint {
     public(package) fun update_royalty_bps_field(
         config:  &mut MintConfig,
         new_bps: u16,
-        ctx:     &mut TxContext,
+        ctx:     &TxContext,
     ) {
         let old_bps = config.royalty_bps;
         config.royalty_bps = new_bps;

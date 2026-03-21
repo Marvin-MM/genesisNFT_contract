@@ -244,6 +244,7 @@ module nft_app::traits {
     public fun admin_set_trait(
         _cap:      &AdminCap,
         kiosk:     &mut Kiosk,
+        kiosk_cap: &KioskOwnerCap,
         nft_id:    ID,
         key:       vector<u8>,
         value:     vector<u8>,
@@ -257,9 +258,8 @@ module nft_app::traits {
         let trait_key = TraitKey { key: key_str };
 
         // Admin does not need KioskOwnerCap — AdminCap is the authority.
-        // We use an unchecked borrow here; Sui's object model ensures
-        // the kiosk reference is valid.
-        let nft = kiosk::borrow_mut_no_cap<SuiNFT>(kiosk, nft_id);
+        // We use standard borrow_mut here; Kiosk prevents mutation without the cap.
+        let nft = kiosk::borrow_mut<SuiNFT>(kiosk, kiosk_cap, nft_id);
 
         if (dynamic_field::exists_(nft::uid_ref(nft), trait_key)) {
             // Update existing
@@ -290,17 +290,18 @@ module nft_app::traits {
 
     /// Admin can remove official traits (e.g., to fix an error).
     public fun admin_remove_trait(
-        _cap:   &AdminCap,
-        kiosk:  &mut Kiosk,
-        nft_id: ID,
-        key:    vector<u8>,
-        ctx:    &mut TxContext,
+        _cap:      &AdminCap,
+        kiosk:     &mut Kiosk,
+        kiosk_cap: &KioskOwnerCap,
+        nft_id:    ID,
+        key:       vector<u8>,
+        ctx:       &mut TxContext,
     ) {
         validate_key(&key);
         let key_str   = string::utf8(key);
         let trait_key = TraitKey { key: key_str };
 
-        let nft = kiosk::borrow_mut_no_cap<SuiNFT>(kiosk, nft_id);
+        let nft = kiosk::borrow_mut<SuiNFT>(kiosk, kiosk_cap, nft_id);
 
         assert!(
             dynamic_field::exists_(nft::uid_ref(nft), trait_key),

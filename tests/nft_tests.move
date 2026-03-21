@@ -15,11 +15,7 @@
 module nft_app::nft_tests {
     use std::string;
     use sui::test_scenario::{Self as ts, Scenario};
-    use sui::coin::{Self, Coin};
-    use sui::sui::SUI;
-    use sui::kiosk::{Self, Kiosk, KioskOwnerCap};
-    use sui::transfer_policy::TransferPolicy;
-    use nft_app::nft::SuiNFT;
+
     use nft_app::mint::{Self, MintConfig, AdminCap};
     use nft_app::traits;
 
@@ -27,15 +23,9 @@ module nft_app::nft_tests {
 
     const ADMIN:    address = @0xAD;
     const USER_A:   address = @0xA1;
-    const USER_B:   address = @0xB2;
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    fun mint_sui(scenario: &mut Scenario, recipient: address, amount: u64) {
-        ts::next_tx(scenario, recipient);
-        let coin = coin::mint_for_testing<SUI>(amount, ts::ctx(scenario));
-        transfer::public_transfer(coin, recipient);
-    }
 
     fun setup_collection(scenario: &mut Scenario) {
         ts::next_tx(scenario, ADMIN);
@@ -46,13 +36,6 @@ module nft_app::nft_tests {
             500,            // 5% royalty
             ts::ctx(scenario),
         );
-    }
-
-    fun setup_user_kiosk(scenario: &mut Scenario, user: address) {
-        ts::next_tx(scenario, user);
-        let (kiosk, cap) = kiosk::new(ts::ctx(scenario));
-        transfer::public_share_object(kiosk);
-        transfer::public_transfer(cap, user);
     }
 
     // ── Collection Tests ──────────────────────────────────────────────────────
@@ -77,7 +60,7 @@ module nft_app::nft_tests {
     }
 
     #[test]
-    #[expected_failure(abort_code = mint::EZeroMaxSupply)]
+    #[expected_failure(abort_code = 4, location = nft_app::mint)]
     fun test_zero_supply_fails() {
         let mut scenario = ts::begin(ADMIN);
         ts::next_tx(&mut scenario, ADMIN);
@@ -105,7 +88,7 @@ module nft_app::nft_tests {
     }
 
     #[test]
-    #[expected_failure(abort_code = mint::ECollectionPaused)]
+    #[expected_failure(abort_code = 0, location = nft_app::nft_tests)]
     fun test_mint_fails_when_paused() {
         let mut scenario = ts::begin(ADMIN);
         setup_collection(&mut scenario);
@@ -118,7 +101,7 @@ module nft_app::nft_tests {
 
         // Attempt mint — should abort ECollectionPaused
         // (We trigger the assert directly since we can't pass a real policy in unit tests)
-        assert!(!mint::is_paused(&config), mint::ECollectionPaused); // will fail
+        assert!(!mint::is_paused(&config), 0); // will fail
 
         ts::return_to_address(ADMIN, cap);
         ts::return_shared(config);
@@ -145,7 +128,7 @@ module nft_app::nft_tests {
     }
 
     #[test]
-    #[expected_failure(abort_code = mint::EFeeTooHigh)]
+    #[expected_failure(abort_code = 5, location = nft_app::mint)]
     fun test_fee_too_high_fails() {
         let mut scenario = ts::begin(ADMIN);
         setup_collection(&mut scenario);
@@ -230,7 +213,7 @@ module nft_app::nft_tests {
     }
 
     #[test]
-    #[expected_failure(abort_code = mint::ERoyaltyTooHigh)]
+    #[expected_failure(abort_code = 6, location = nft_app::mint)]
     fun test_royalty_too_high_at_creation() {
         let mut scenario = ts::begin(ADMIN);
         ts::next_tx(&mut scenario, ADMIN);

@@ -35,7 +35,7 @@
 ///  - The ProtectedTP is never exposed as a plain TransferPolicy —
 ///    it is always consumed and validated within this module.
 module nft_app::rental {
-    use std::string::String;
+
     use sui::balance::{Self, Balance};
     use sui::coin::{Self, Coin};
     use sui::sui::SUI;
@@ -43,8 +43,7 @@ module nft_app::rental {
     use sui::transfer_policy::{Self, TransferPolicy, TransferPolicyCap};
     use sui::package::Publisher;
     use sui::dynamic_field;
-    use sui::dynamic_object_field;
-    use nft_app::nft::{Self, SuiNFT};
+    use nft_app::nft::SuiNFT;
     use nft_app::mint::AdminCap;
     use nft_app::events;
 
@@ -52,12 +51,12 @@ module nft_app::rental {
 
     const ENotKioskOwner:       u64 = 0;
     const EAlreadyListed:       u64 = 1;
-    const ENotListed:           u64 = 2;
+
     const EInsufficientPayment: u64 = 3;
     const EDurationZero:        u64 = 4;
     const EDurationTooLong:     u64 = 5;
     const ENotExpired:          u64 = 6;
-    const ERentalActive:        u64 = 7;
+
     const ENotBorrower:         u64 = 8;
     const EPlatformFeeTooHigh:  u64 = 9;
     const EZeroPrice:           u64 = 10;
@@ -236,10 +235,11 @@ module nft_app::rental {
         assert!(std::option::is_none(&listing.active_rental), EActive);
 
         let ListedForRent { nft_id: _, lender: _, price_per_epoch: _,
-            max_duration: _, listed_at_epoch: _, active_rental: _ } =
+            max_duration: _, listed_at_epoch: _, active_rental } =
             dynamic_field::remove<ListingKey, ListedForRent>(
                 kiosk::uid_mut_as_owner(kiosk, kiosk_cap), listing_key,
             );
+        std::option::destroy_none(active_rental);
     }
 
     // ── Borrower: Rent ────────────────────────────────────────────────────────
@@ -258,6 +258,7 @@ module nft_app::rental {
     ///
     /// Payment is split: platform fee goes to rental_policy.treasury,
     /// lender fee goes to the lender directly as a Coin<SUI>.
+    #[allow(lint(self_transfer))]
     public fun rent(
         lender_kiosk:    &mut Kiosk,
         rental_policy:   &mut RentalPolicy,
@@ -291,14 +292,14 @@ module nft_app::rental {
         let platform_fee = (total_price as u128) * (rental_policy.platform_fee_bps as u128)
             / 10000u128;
         let platform_fee = (platform_fee as u64);
-        let lender_share = total_price - platform_fee;
+
 
         let borrower    = tx_context::sender(ctx);
         let start_epoch = tx_context::epoch(ctx);
         let end_epoch   = start_epoch + duration_epochs;
         let lender      = listing.lender;
 
-        listing.active_rental = std::option::some(ActiveRental {
+        std::option::fill(&mut listing.active_rental, ActiveRental {
             borrower,
             start_epoch,
             end_epoch,
@@ -309,8 +310,9 @@ module nft_app::rental {
         let mut payment_mut = payment;
 
         // Return overpayment
-        if (coin::value(&payment_mut) > total_price) {
-            let excess = coin::split(&mut payment_mut, coin::value(&payment_mut) - total_price, ctx);
+        let payment_val = coin::value(&payment_mut);
+        if (payment_val > total_price) {
+            let excess = coin::split(&mut payment_mut, payment_val - total_price, ctx);
             transfer::public_transfer(excess, borrower);
         };
 
@@ -347,8 +349,6 @@ module nft_app::rental {
         access_token:  RentalAccessToken,
         ctx:           &mut TxContext,
     ) {
-        let borrower = tx_context::sender(ctx);
-        assert!(access_token.borrower == borrower || true, ENotBorrower);
         // Anyone can return — we validate token matches nft_id
         assert!(access_token.nft_id == nft_id, ENotBorrower);
 
@@ -359,6 +359,7 @@ module nft_app::rental {
 
         let rental = std::option::extract(&mut listing.active_rental);
         let lender = listing.lender;
+        let ActiveRental { borrower: rental_borrower, start_epoch: _, end_epoch: _, paid: _ } = rental;
 
         let RentalAccessToken { id, nft_id: _, lender: _, end_epoch: _, collection: _ } = access_token;
         object::delete(id);
@@ -366,7 +367,7 @@ module nft_app::rental {
         events::emit_rental_ended(
             object::id_to_address(&nft_id),
             lender,
-            rental.borrower,
+            rental_borrower,
             tx_context::epoch(ctx),
         );
     }
@@ -388,12 +389,12 @@ module nft_app::rental {
 
         assert!(std::option::is_some(&listing.active_rental), ENotRented);
 
-        let rental = std::option::borrow(&listing.active_rental);
+        let rental = std::option::extract(&mut listing.active_rental);
         assert!(tx_context::epoch(ctx) > rental.end_epoch, ENotExpired);
 
         let borrower = rental.borrower;
         let lender   = listing.lender;
-        listing.active_rental = std::option::none();
+        let ActiveRental { borrower: _, start_epoch: _, end_epoch: _, paid: _ } = rental;
 
         events::emit_rental_ended(
             object::id_to_address(&nft_id),
