@@ -1,124 +1,141 @@
-# Frontend Integration Guide (Developer Docs)
+# Frontend Integration Guide (nft_app)
 
-This document is designed to guide frontend developers on how to properly interface with the `nft_app` smart contracts via the `sui.js` or `@mysten/sui` SDKs, specifically covering standard integration practices for our core, minting, staking, and upgrade modules.
+This document provides a guide for frontend developers (React/TypeScript, dAppKit, or raw Sui TS SDK) on how to interact with the `nft_app` smart contract package.
 
-## 1. General Architecture & Kiosks
+## 1. General Principles
+- **Programmable Transaction Blocks (PTBs)**: Most actions require building a `TransactionBlock`. You will often chain commands together (like splitting SUI coins to pay for a mint).
+- **Sui Kiosk**: All NFTs in this platform natively use Sui Kiosk.
+  - If a user doesn't have a Kiosk, you must create one for them in the same transaction block using `kiosk::new`, issue the `KioskOwnerCap` to their address, and use the new Kiosk for minting.
+  - Operations like trading, renting, or staking require a valid `Kiosk` and `KioskOwnerCap`.
 
-Most integrations center around the fact that all assets natively enter and exit via a **Sui Kiosk** environment. 
-- You should expect all NFTs fetched from a user's wallet to actually reside inside their initialized Kiosk (`0x2::kiosk::Kiosk`) object.
-- **PTB Requirement**: Nearly all mint or trading actions require passing in `&mut Kiosk` and `&KioskOwnerCap`. Your application will need a frontend flow to query `sui_getObjectsOwnedByAddress` and find the user's `KioskOwnerCap`. If it doesn't exist, your transaction should bundle an initialization call to `0x2::kiosk::new()`.
+---
 
 ## 2. Reading Contract State
 
-To query global configuration objects, use the respective object IDs (supplied by the deployer) to run `sui_getObject` commands with `showContent: true`.
+To build your UI, query the shared objects instantiated by the contract:
 
-*   **Minting Configurations**: Read `MintConfig`. Look for `current_phase` (`0` typically means Closed, `1` Allowlist, `2` Public). Check `max_per_wallet_public` parameters.
-*   **Dutch Auction Data**: Using the `AuctionConfig` ID, calculate the dynamic sale price. Because `sui_getObject` reveals the exact `start_epoch`, `start_price`, and `decay_per_epoch`, you can use Javascript `Math.max()` to simulate the precise `decay` value natively on the frontend without doing unneeded RPC calls.
-*   **Staking Rate**: Query the `StakingPool` object. Extract the `reward_rate_per_epoch` from its contents to calculate potential APY for the UI.
+### Global Mint Configuration
+Object Type: `<PACKAGE_ID>::mint::MintConfig`
+- `treasury_balance`: Check accrued funds.
+- `mint_fee`: The standard price to mint in MIST (1 SUI = 1,000,000,000 MIST).
+- `current_phase`: Current phase. `0 = UI Closed, 1 = Allowlist, 2 = Public`.
+- `allowlist_merkle_root`: Byte array. If present, use this to verify your local merkle tree against the chain.
+- `max_supply` vs `minted_count`: Use to render an `X / Y Minted` progress bar.
 
-## 3. Creating Programmable Transaction Blocks (PTB)
+### Staking Pool
+Object Type: `<PACKAGE_ID>::staking::StakingPool`
+- `active`: Boolean. If false, disable the "Stake" button.
+- `reward_rate_per_epoch`: Base tokens earned per epoch.
+- `total_staked`: Total NFTs locked in the pool.
 
-Below are standardized execution flows for the SDK (`TransactionBlock`/`Transaction`).
+---
 
-### Minting an NFT
+## 3. Core Write Transactions (PTBs)
 
-If the user targets standard minting flows:
+### A. Standard Public Mint
+**Contract**: `mint::mint_to_kiosk`
+```typescript
+import { TransactionBlock } from '@mysten/sui.js/transactions';
 
-```javascript
-import { Transaction } from "@mysten/sui/transactions";
+const txb = new TransactionBlock();
+// 1. Split exact fee from gas
+const [feeCoin] = txb.splitCoins(txb.gas, [txb.pure(mintFeeMist)]);
 
-const tx = new Transaction();
-// Create split coin for payment from Gas
-const [paymentCoin] = tx.splitCoins(tx.gas, [tx.pure.u64("1000000000")]); // e.g. 1 SUI
-
-tx.moveCall({
-    target: `${PACKAGE_ID}::mint::mint_to_kiosk`,
-    arguments: [
-        tx.object(MINT_CONFIG_ID),       // &mut MintConfig
-        tx.object(USER_KIOSK_ID),        // &mut Kiosk
-        tx.object(USER_KIOSK_CAP_ID),    // &KioskOwnerCap
-        tx.object(POLICY_ID),            // &TransferPolicy<SuiNFT>
-        paymentCoin,                     // Coin<SUI>
-        tx.pure.vector('u8', []),        // merkle_proof
-    ]
-});
-```
-*Note: If the `current_phase` is strictly set to allowlists, construct the Keccak256 tree hashes dynamically on the server or UI and pass them into the `merkle_proof` array.*
-
-### Staking an NFT
-
-Because our staking logic uses Native Kiosk Extensions (for asset locking), your `stake` button logic must also ensure that the `StakingExtension` is actively installed on their active Kiosk:
-
-```javascript
-// Step 1: Pre-flight check off-chain via `kiosk_extension::is_installed`
-// or just bundle the install call natively into the PTB!
-
-const tx = new Transaction();
-tx.moveCall({
-    target: `${PACKAGE_ID}::staking::install_extension`,
-    arguments: [
-        tx.object(USER_KIOSK_ID), 
-        tx.object(USER_KIOSK_CAP_ID)
-    ]
-});
-
-// Step 2: Push the item securely into the backend Bag
-tx.moveCall({
-    target: `${PACKAGE_ID}::staking::stake`,
-    arguments: [
-        tx.object(STAKING_POOL_ID), 
-        tx.object(USER_KIOSK_ID), 
-        tx.object(USER_KIOSK_CAP_ID), 
-        tx.pure.id(NFT_OBJECT_ID)
-    ]
+// 2. Call mint
+txb.moveCall({
+  target: `${PACKAGE_ID}::mint::mint_to_kiosk`,
+  arguments: [
+    txb.object(MINT_CONFIG_ID),
+    txb.object(USER_KIOSK_ID),
+    txb.object(USER_KIOSK_CAP_ID),
+    txb.object(TRANSFER_POLICY_ID), // From Royalty module
+    txb.pure(merkleProofBytes),     // Empty array [] if public mint
+    feeCoin,
+    txb.object('0x8') // The active Clock object
+  ],
 });
 ```
 
-### Claiming Rewards & Unstaking
+### B. Allowlist Mint
+Generate a Merkle proof in your backend or frontend static file for the user's address. Pass the sibling hashes as `vector<vector<u8>>` to the `mint_to_kiosk` call in place of the empty array.
 
-You can `claim_rewards` natively without pulling the NFT out. Unstaking will automatically trigger the final claim algorithm alongside it.
+---
 
-```javascript
-const tx = new Transaction();
-tx.moveCall({
-    target: `${PACKAGE_ID}::staking::unstake`,
-    arguments: [
-        tx.object(STAKING_POOL_ID),
-        tx.object(REWARD_MINT_CAP_ID),
-        tx.object(USER_KIOSK_ID),
-        tx.object(USER_KIOSK_CAP_ID),
-        tx.object(TRANSFER_POLICY_ID),  // Requires the standard policy as a reference
-        tx.pure.id(NFT_OBJECT_ID)
-    ]
+## 4. Advanced Minting Flows
+
+### A. Commit & Reveal (Randomized Traits)
+This process takes two separate user signatures/transactions, or a backend relayer.
+1. **Commit Tx**: Call `commit_reveal::request_mint`. The user pays the mint fee and receives a `MintCommitment` object.
+2. **Reveal Tx**: Once the `MintCommitment` is finalized on-chain, read its ID.
+```typescript
+txb.moveCall({
+  target: `${PACKAGE_ID}::commit_reveal::reveal`,
+  arguments: [
+    txb.object(COMMIT_REVEAL_CONFIG_ID),
+    txb.object(MINT_CONFIG_ID),
+    txb.object(MINT_COMMITMENT_ID), // From step 1
+    txb.object(USER_KIOSK_ID),
+    txb.object(USER_KIOSK_CAP_ID),
+    txb.object(TRANSFER_POLICY_ID),
+    txb.object('0x8'),           // Clock object
+    txb.object('0x...'),         // The system sui::random::Random object
+  ],
 });
 ```
 
-### Upgrading / Merging 
+### B. Dutch Auction
+Read `dutch_auction::current_price(auctionId, clockId)` to render the precise moving price to the user in your React UI.
+Call `dutch_auction::buy` to purchase.
 
-For `Burn-to-Upgrade`, you must instruct the user to select one NFT as the sacrifice and another as the target. The system will index the `UpgradeConfig` logic arrays.
+---
 
-```javascript
-const tx = new Transaction();
-tx.moveCall({
-    target: `${PACKAGE_ID}::upgrade::upgrade_nft`,
-    arguments: [
-        tx.object(UPGRADE_CONFIG_ID),
-        tx.object(USER_KIOSK_ID),           // Sacrifice Kiosk
-        tx.object(USER_KIOSK_CAP_ID),
-        tx.pure.id(SACRIFICE_NFT_ID),       // Object to Burn
-        tx.object(USER_KIOSK_ID),           // Target Kiosk
-        tx.object(USER_KIOSK_CAP_ID),
-        tx.pure.id(TARGET_NFT_ID)           // Object to retain incremented stats
-    ]
+## 5. Engaging with Mechanics
+
+### Staking NFTs
+Before a user can stake, their Kiosk must have the `StakingExtension` installed.
+
+1. **Check for Extension**: Read the User's Kiosk object dynamic fields, or safely wrap an `install_extension` call if you aren't sure.
+2. **Stake**:
+```typescript
+txb.moveCall({
+  target: `${PACKAGE_ID}::staking::install_extension`, // Optional/Idempotent if handled
+  arguments: [txb.object(USER_KIOSK_ID), txb.object(USER_KIOSK_CAP_ID)]
+});
+
+txb.moveCall({
+  target: `${PACKAGE_ID}::staking::stake`,
+  arguments: [
+    txb.object(STAKING_POOL_ID),
+    txb.object(USER_KIOSK_ID),
+    txb.object(USER_KIOSK_CAP_ID),
+    txb.pure(NFT_ID_TO_STAKE),
+  ],
 });
 ```
 
-## 4. Querying Custom On-Chain Storage 
+### Burn-to-Upgrade
+User burns NFT "A" to level up the specific trait of NFT "B".
+```typescript
+txb.moveCall({
+  target: `${PACKAGE_ID}::upgrade::upgrade_nft`,
+  arguments: [
+    txb.object(UPGRADE_CONFIG_ID),
+    txb.object(USER_KIOSK_ID),        // Kiosk holding NFT A
+    txb.object(USER_KIOSK_CAP_ID),
+    txb.pure(BURN_NFT_ID),            // The sacrifice
+    txb.object(USER_KIOSK_ID),        // target Kiosk
+    txb.object(USER_KIOSK_CAP_ID),
+    txb.pure(TARGET_NFT_ID),          // The NFT receiving the buff
+  ],
+});
+```
 
-Feature 6 integrates complex storage patterns. A `SuiNFT` object contains a `storage_type: u8` field.
-* `0` = Basic URL (Parse standard `image_url` string value)
-* `1` = On-Chain SVG (Dynamic Field)
-* `2` = Walrus Blob ID (Dynamic Field)
+## 6. Events Indexing
+All actions emit events from `events.move`. Use the Sui indexer or WebSockets to listen to:
+- `nft_app::events::NFTMinted`
+- `nft_app::events::NFTUpgraded`
+- `nft_app::events::NFTStaked`
+- `nft_app::events::RewardsClaimed`
+- `nft_app::events::RoyaltySplitPaid` 
 
-Since it is backed by dynamic fields to prevent massive load limits on indexers, you must run:
-`sui_getDynamicFieldObject` passing the `ObjectId` of the particular NFT and the equivalent byte-array representing the key (e.g., `["s", "v", "g"]` or `["w", "a", "l", "r", "u", "s"]`). You can natively render the output on standard Web UI blobs using `<object>` strings.
+These events are strictly shaped and contain the necessary metadata (`nft_id`, `recipient`, `amount`) for creating an offline graph of the contract's history.
