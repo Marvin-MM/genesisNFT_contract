@@ -19,16 +19,21 @@
 ///    by a later caller.
 ///  - `created_at_epoch` uses tx_context::epoch which is the consensus
 ///    epoch — not a wall clock and not spoofable.
+///  - `storage_type` encodes how to resolve the asset:
+///      0 = external URL (original behaviour)
+///      1 = on-chain SVG stored as a dynamic field (on_chain_storage.move)
+///      2 = Walrus blob reference (on_chain_storage.move)
 module nft_app::nft {
     use std::string::{Self, String};
     use sui::package;
     use sui::display;
     use nft_app::events;
 
-    // ── Constants ─────────────────────────────────────────────────────────────
+    // ── Storage Type Constants ─────────────────────────────────────────────────
 
-
-    // ── Constants ─────────────────────────────────────────────────────────────
+    /// Asset resolved via external URL (default).
+    const STORAGE_URL:   u8 = 0;
+    // Internal flag for Feature 6 (0: Not Set, 1: SVG, 2: Walrus)
 
     // ── One-Time Witness ──────────────────────────────────────────────────────
 
@@ -52,8 +57,8 @@ module nft_app::nft {
         name:              String,
         /// Short description (plain text, no HTML).
         description:       String,
-        /// IPFS URI or HTTPS URL pointing to the primary media file.
-        /// Format: "ipfs://Qm..." or "https://...".
+        /// IPFS URI, HTTPS URL, "on-chain" marker, or "walrus://<id>".
+        /// Updated by on_chain_storage.move via set_image_url().
         image_url:         String,
         /// Thumbnail URL used in list views (can equal image_url).
         thumbnail_url:     String,
@@ -63,6 +68,9 @@ module nft_app::nft {
         token_id:          u64,
         /// Consensus epoch at mint time.
         created_at_epoch:  u64,
+        /// How to resolve the media asset:
+        ///   0 = URL, 1 = on-chain SVG, 2 = Walrus blob.
+        storage_type:      u8,
     }
 
     // ── Init ──────────────────────────────────────────────────────────────────
@@ -119,6 +127,7 @@ module nft_app::nft {
             creator:          tx_context::sender(ctx),
             token_id,
             created_at_epoch: tx_context::epoch(ctx),
+            storage_type:     STORAGE_URL,
         }
     }
 
@@ -136,11 +145,25 @@ module nft_app::nft {
 
         let SuiNFT {
             id, name: _, description: _, image_url: _, thumbnail_url: _,
-            creator: _, token_id: _, created_at_epoch: _,
+            creator: _, token_id: _, created_at_epoch: _, storage_type: _,
         } = nft;
 
         events::emit_burned(nft_id, owner, tx_context::epoch(ctx));
         object::delete(id);
+    }
+
+    // ── Package-Visible Mutators (for on_chain_storage.move) ──────────────────
+
+    /// Update the image_url field.  Called by on_chain_storage when storage
+    /// strategy changes.  Package-visible only — users cannot call directly.
+    public(package) fun set_image_url(nft: &mut SuiNFT, url: String) {
+        nft.image_url = url;
+    }
+
+    /// Update the storage_type field.  Called by on_chain_storage.
+    /// Valid values: 0 (URL), 1 (SVG), 2 (Walrus).
+    public(package) fun set_storage_type(nft: &mut SuiNFT, t: u8) {
+        nft.storage_type = t;
     }
 
     // ── Read-only Accessors ───────────────────────────────────────────────────
@@ -155,6 +178,7 @@ module nft_app::nft {
     public fun token_id(nft: &SuiNFT): u64               { nft.token_id }
     public fun created_at_epoch(nft: &SuiNFT): u64       { nft.created_at_epoch }
     public fun id(nft: &SuiNFT): address                 { object::uid_to_address(&nft.id) }
+    public fun storage_type(nft: &SuiNFT): u8            { nft.storage_type }
 
     /// Exposes a mutable borrow of the UID for dynamic field operations.
     /// `package` visibility — only traits.move uses this.

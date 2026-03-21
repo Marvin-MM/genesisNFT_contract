@@ -221,4 +221,35 @@ module nft_app::nft_tests {
         mint::new_collection(b"Bad", 100, 1_000_000_000, 6000, ts::ctx(&mut scenario));
         ts::end(scenario);
     }
+
+    #[test]
+    fun test_feature_setup_flows() {
+        use nft_app::upgrade;
+        use nft_app::staking;
+
+        let mut scenario = ts::begin(ADMIN);
+        setup_collection(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let config = ts::take_from_address<AdminCap>(&scenario, ADMIN);
+
+        // Feature 7: Upgrade setup
+        upgrade::create_config(
+            &config,
+            vector::empty(),
+            0,
+            b"Merged",
+            ts::ctx(&mut scenario)
+        );
+
+        // Feature 8: Staking setup
+        staking::setup_pool(
+            &config,
+            100,
+            ts::ctx(&mut scenario)
+        );
+
+        ts::return_to_address(ADMIN, config);
+        ts::end(scenario);
+    }
 }

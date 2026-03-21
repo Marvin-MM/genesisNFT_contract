@@ -1,0 +1,89 @@
+/// Module: reward_token
+///
+/// Feature 8 (Part A) — Fungible Reward Token for Staking.
+///
+/// Defines the REWARD_TOKEN coin using Sui's coin module, created with a
+/// One-Time Witness in `init`. The TreasuryCap is wrapped inside a
+/// RewardMintCap (key-only) to restrict minting to the staking module via
+/// a public(package) function, preventing unconstrained inflation.
+///
+/// Token properties:
+///  - Decimals: 9 (matching SUI base unit granularity)
+///  - Symbol:   "NFTR"
+///  - Name:     "NFT Reward Token"
+///
+/// Security invariants:
+///  - Only staking.move can call mint_rewards (public(package) visibility).
+///  - RewardMintCap has key-only abilities — it cannot be freely transferred.
+///    The deployer must transfer it to the StakingPool admin after setup.
+///  - CoinMetadata is shared (standard Sui pattern for fungible tokens).
+module nft_app::reward_token {
+    use sui::coin::{Self, TreasuryCap};
+    use sui::url;
+
+    // ── One-Time Witness ──────────────────────────────────────────────────────
+
+    /// OTW for REWARD_TOKEN. Must be SCREAMING_SNAKE_CASE matching the module name.
+    public struct REWARD_TOKEN has drop {}
+
+    // ── Mint Authority Wrapper ─────────────────────────────────────────────────
+
+    /// Thin wrapper around TreasuryCap that restricts minting to staking.move.
+    /// key-only: soulbound, cannot be stored in other objects without care.
+    public struct RewardMintCap has key {
+        id:          UID,
+        treasury:    TreasuryCap<REWARD_TOKEN>,
+    }
+
+    // ── Init ──────────────────────────────────────────────────────────────────
+
+    /// Called once at publish time to create the currency.
+    /// CoinMetadata is shared; RewardMintCap goes to the deployer.
+    #[allow(deprecated_usage)]
+    fun init(otw: REWARD_TOKEN, ctx: &mut TxContext) {
+        let (treasury, metadata) = coin::create_currency<REWARD_TOKEN>(
+            otw,
+            9,                              // decimals
+            b"NFTR",                        // symbol
+            b"NFT Reward Token",            // name
+            b"Earned by staking SuiNFTs in the nft_app staking pool.", // description
+            std::option::some(url::new_unsafe_from_bytes(
+                b"https://your-project.xyz/nftr_icon.png"
+            )),
+            ctx,
+        );
+
+        // Share CoinMetadata — standard Sui pattern for fungible tokens.
+        transfer::public_share_object(metadata);
+
+        // Wrap TreasuryCap so only staking.move can mint.
+        let mint_cap = RewardMintCap {
+            id:      object::new(ctx),
+            treasury,
+        };
+
+        // Transfer to deployer. The deployer should subsequently pass this
+        // to staking::setup_pool or store it safely (e.g., multisig).
+        transfer::transfer(mint_cap, tx_context::sender(ctx));
+    }
+
+    // ── Package-Visible Mint ──────────────────────────────────────────────────
+
+    /// Mint `amount` REWARD_TOKEN and transfer to `recipient`.
+    /// Only callable from within the nft_app package (staking.move).
+    public(package) fun mint_rewards(
+        cap:       &mut RewardMintCap,
+        amount:    u64,
+        recipient: address,
+        ctx:       &mut TxContext,
+    ) {
+        let token = coin::mint(&mut cap.treasury, amount, ctx);
+        transfer::public_transfer(token, recipient);
+    }
+
+    // ── Read Accessors ────────────────────────────────────────────────────────
+
+    public fun total_supply(cap: &RewardMintCap): u64 {
+        coin::total_supply(&cap.treasury)
+    }
+}

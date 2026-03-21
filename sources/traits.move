@@ -341,4 +341,66 @@ module nft_app::traits {
             0
         }
     }
+
+    // ── Package-Level Direct Trait Writer (for upgrade.move) ──────────────────
+
+    /// Write an official trait directly on a bare SuiNFT reference.
+    ///
+    /// This is `public(package)` — only callable from within nft_app.
+    /// It is used by upgrade.move and commit_reveal.move where the caller
+    /// has already proved ownership by taking the NFT out of a kiosk via
+    /// KioskOwnerCap.  This avoids a circular dependency on Kiosk.
+    ///
+    /// Creates a new trait or updates an existing one, marking it official.
+    public(package) fun set_trait_direct(
+        nft:         &mut SuiNFT,
+        key:         vector<u8>,
+        value:       vector<u8>,
+        is_official: bool,
+        ctx:         &TxContext,
+    ) {
+        validate_key(&key);
+        validate_value(&value);
+
+        let key_str   = string::utf8(key);
+        let value_str = string::utf8(value);
+        let trait_key = TraitKey { key: key_str };
+
+        if (dynamic_field::exists_(nft::uid_ref(nft), trait_key)) {
+            let tv = dynamic_field::borrow_mut<TraitKey, TraitValue>(
+                nft::uid_mut(nft), trait_key,
+            );
+            let old_val = tv.value;
+            tv.value      = value_str;
+            tv.is_official = is_official;
+            tv.updated_at = tx_context::epoch(ctx);
+            events::emit_trait_updated(
+                nft::id(nft), key_str, old_val, value_str, tx_context::sender(ctx),
+            );
+        } else {
+            dynamic_field::add(
+                nft::uid_mut(nft),
+                trait_key,
+                TraitValue { value: value_str, is_official, updated_at: tx_context::epoch(ctx) },
+            );
+            increment_count(nft);
+            events::emit_trait_added(
+                nft::id(nft), key_str, value_str, tx_context::sender(ctx),
+            );
+        };
+    }
+
+    /// Read a trait value by key from a bare SuiNFT (package-visible).
+    /// Returns the raw string value without other metadata.
+    public(package) fun get_trait_value_direct(nft: &SuiNFT, key: vector<u8>): String {
+        let key_str   = string::utf8(key);
+        let trait_key = TraitKey { key: key_str };
+        assert!(
+            dynamic_field::exists_(nft::uid_ref(nft), trait_key),
+            ETraitNotFound,
+        );
+        let tv = dynamic_field::borrow<TraitKey, TraitValue>(nft::uid_ref(nft), trait_key);
+        tv.value
+    }
 }
+
