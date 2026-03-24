@@ -93,8 +93,8 @@ module nft_app::nft {
         display::add(&mut disp, string::utf8(b"creator"),       string::utf8(b"{creator}"));
         display::add(&mut disp, string::utf8(b"token_id"),      string::utf8(b"{token_id}"));
         // project_url and link are static — set them to your actual domain
-        display::add(&mut disp, string::utf8(b"project_url"),   string::utf8(b"https://your-project.xyz"));
-        display::add(&mut disp, string::utf8(b"link"),          string::utf8(b"https://your-project.xyz/nft/{token_id}"));
+        display::add(&mut disp, string::utf8(b"project_url"),   string::utf8(b"https://suinft-launchpad.vercel.app"));
+        display::add(&mut disp, string::utf8(b"link"),          string::utf8(b"https://suinft-launchpad.vercel.app/nft/{token_id}"));
 
         display::update_version(&mut disp);
 

@@ -44,11 +44,11 @@ module nft_app::reward_token {
         let (treasury, metadata) = coin::create_currency<REWARD_TOKEN>(
             otw,
             9,                              // decimals
-            b"NFTR",                        // symbol
-            b"NFT Reward Token",            // name
-            b"Earned by staking SuiNFTs in the nft_app staking pool.", // description
+            b"SGR",                        // symbol
+            b"Sui Genesis Reward Token",            // name
+            b"Earned by staking Sui Genesis NFTs in the Sui Genesis Stake Pool.", // description
             std::option::some(url::new_unsafe_from_bytes(
-                b"https://your-project.xyz/nftr_icon.png"
+                b"https://suinft-launchpad.vercel.app/nftr_icon.png"
             )),
             ctx,
         );
