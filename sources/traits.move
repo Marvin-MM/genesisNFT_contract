@@ -38,14 +38,16 @@ module nft_app::traits {
 
     // ── Error Codes ───────────────────────────────────────────────────────────
 
-    const ENotKioskOwner:       u64 = 0;
-    const EEmptyKey:            u64 = 1;
-    const EEmptyValue:          u64 = 2;
-    const ETraitAlreadyExists:  u64 = 3;
-    const ETraitNotFound:       u64 = 4;
+    const ENotKioskOwner:        u64 = 0;
+    const EEmptyKey:             u64 = 1;
+    const EEmptyValue:           u64 = 2;
+    const ETraitAlreadyExists:   u64 = 3;
+    const ETraitNotFound:        u64 = 4;
     const ECannotRemoveOfficial: u64 = 5;
-    const EKeyTooLong:          u64 = 6;
-    const EValueTooLong:        u64 = 7;
+    const EKeyTooLong:           u64 = 6;
+    const EValueTooLong:         u64 = 7;
+    const ETraitLocked:          u64 = 8;   // user-locked, cannot modify yet
+    const ELockNotExpired:        u64 = 9;   // cannot unlock before unlock_epoch
 
     // ── Constants ─────────────────────────────────────────────────────────────
 
@@ -69,12 +71,15 @@ module nft_app::traits {
 
     /// Stored value for each trait.
     public struct TraitValue has store {
-        value:       String,
+        value:        String,
         /// True if this trait was set by an AdminCap holder.
         /// Official traits cannot be removed by the NFT owner.
-        is_official: bool,
+        is_official:  bool,
         /// Epoch when this value was last written.
-        updated_at:  u64,
+        updated_at:   u64,
+        /// Epoch until which owner has voluntarily locked this trait.
+        /// 0 = not locked.  Only the NFT owner can set this.
+        locked_until: u64,
     }
 
     // ── Internal Helpers ──────────────────────────────────────────────────────
@@ -137,7 +142,7 @@ module nft_app::traits {
         dynamic_field::add(
             nft::uid_mut(nft),
             trait_key,
-            TraitValue { value: value_str, is_official: false, updated_at: tx_context::epoch(ctx) },
+            TraitValue { value: value_str, is_official: false, updated_at: tx_context::epoch(ctx), locked_until: 0 },
         );
 
         increment_count(nft);
@@ -176,6 +181,12 @@ module nft_app::traits {
 
         let trait_val = dynamic_field::borrow_mut<TraitKey, TraitValue>(
             nft::uid_mut(nft), trait_key,
+        );
+
+        // Enforce user-set lock
+        assert!(
+            trait_val.locked_until == 0 || tx_context::epoch(ctx) > trait_val.locked_until,
+            ETraitLocked,
         );
 
         let old_val = trait_val.value;
@@ -217,8 +228,13 @@ module nft_app::traits {
         );
         // Owners cannot strip official traits (rarity, XP, etc.)
         assert!(!trait_val.is_official, ECannotRemoveOfficial);
+        // Owners cannot remove a trait they have personally locked
+        assert!(
+            trait_val.locked_until == 0 || tx_context::epoch(ctx) > trait_val.locked_until,
+            ETraitLocked,
+        );
 
-        let TraitValue { value: _, is_official: _, updated_at: _ } =
+        let TraitValue { value: _, is_official: _, updated_at: _, locked_until: _ } =
             dynamic_field::remove<TraitKey, TraitValue>(nft::uid_mut(nft), trait_key);
 
         decrement_count(nft);
@@ -279,7 +295,7 @@ module nft_app::traits {
             dynamic_field::add(
                 nft::uid_mut(nft),
                 trait_key,
-                TraitValue { value: value_str, is_official: true, updated_at: tx_context::epoch(ctx) },
+                TraitValue { value: value_str, is_official: true, updated_at: tx_context::epoch(ctx), locked_until: 0 },
             );
             increment_count(nft);
             events::emit_trait_added(
@@ -308,7 +324,7 @@ module nft_app::traits {
             ETraitNotFound,
         );
 
-        let TraitValue { value: _, is_official: _, updated_at: _ } =
+        let TraitValue { value: _, is_official: _, updated_at: _, locked_until: _ } =
             dynamic_field::remove<TraitKey, TraitValue>(nft::uid_mut(nft), trait_key);
 
         decrement_count(nft);
@@ -381,7 +397,7 @@ module nft_app::traits {
             dynamic_field::add(
                 nft::uid_mut(nft),
                 trait_key,
-                TraitValue { value: value_str, is_official, updated_at: tx_context::epoch(ctx) },
+                TraitValue { value: value_str, is_official, updated_at: tx_context::epoch(ctx), locked_until: 0 },
             );
             increment_count(nft);
             events::emit_trait_added(
@@ -401,6 +417,93 @@ module nft_app::traits {
         );
         let tv = dynamic_field::borrow<TraitKey, TraitValue>(nft::uid_ref(nft), trait_key);
         tv.value
+    }
+
+    // ── Phase 3: User-Managed Trait Locking ───────────────────────────────────
+
+    /// NFT owner voluntarily locks one of their own (non-official) traits
+    /// until `unlock_after_epoch`.  While locked, neither update_trait nor
+    /// remove_trait can modify it.  This is an opt-in immutability signal
+    /// that collectors or game integrations can rely on.
+    public fun lock_trait(
+        kiosk:              &mut Kiosk,
+        kiosk_cap:          &KioskOwnerCap,
+        nft_id:             ID,
+        key:                vector<u8>,
+        unlock_after_epoch: u64,
+        ctx:                &mut TxContext,
+    ) {
+        assert!(kiosk::has_access(kiosk, kiosk_cap), ENotKioskOwner);
+        validate_key(&key);
+
+        let key_str   = string::utf8(key);
+        let trait_key = TraitKey { key: key_str };
+
+        let nft = kiosk::borrow_mut<SuiNFT>(kiosk, kiosk_cap, nft_id);
+
+        assert!(
+            dynamic_field::exists_(nft::uid_ref(nft), trait_key),
+            ETraitNotFound,
+        );
+
+        let tv = dynamic_field::borrow_mut<TraitKey, TraitValue>(
+            nft::uid_mut(nft), trait_key,
+        );
+        tv.locked_until = unlock_after_epoch;
+
+        events::emit_trait_locked(
+            nft::id(nft),
+            key_str,
+            tx_context::sender(ctx),
+            unlock_after_epoch,
+            tx_context::epoch(ctx),
+        );
+    }
+
+    /// Unlock a previously user-locked trait.  The epoch must have passed.
+    /// This gives users a guaranteed escape hatch — even if they set a very
+    /// long lock, they can always unlock after the epoch they specified.
+    public fun unlock_trait(
+        kiosk:     &mut Kiosk,
+        kiosk_cap: &KioskOwnerCap,
+        nft_id:    ID,
+        key:       vector<u8>,
+        ctx:       &mut TxContext,
+    ) {
+        assert!(kiosk::has_access(kiosk, kiosk_cap), ENotKioskOwner);
+        validate_key(&key);
+
+        let key_str   = string::utf8(key);
+        let trait_key = TraitKey { key: key_str };
+
+        let nft = kiosk::borrow_mut<SuiNFT>(kiosk, kiosk_cap, nft_id);
+
+        assert!(
+            dynamic_field::exists_(nft::uid_ref(nft), trait_key),
+            ETraitNotFound,
+        );
+
+        let tv = dynamic_field::borrow_mut<TraitKey, TraitValue>(
+            nft::uid_mut(nft), trait_key,
+        );
+        // Must wait until the epoch the user specified
+        assert!(tx_context::epoch(ctx) > tv.locked_until, ELockNotExpired);
+        tv.locked_until = 0;
+
+        events::emit_trait_unlocked(
+            nft::id(nft),
+            key_str,
+            tx_context::sender(ctx),
+            tx_context::epoch(ctx),
+        );
+    }
+
+    /// Read lock status of a trait.
+    public fun trait_locked_until(nft: &SuiNFT, key: String): u64 {
+        let trait_key = TraitKey { key };
+        if (!dynamic_field::exists_(nft::uid_ref(nft), trait_key)) return 0;
+        let tv = dynamic_field::borrow<TraitKey, TraitValue>(nft::uid_ref(nft), trait_key);
+        tv.locked_until
     }
 }
 

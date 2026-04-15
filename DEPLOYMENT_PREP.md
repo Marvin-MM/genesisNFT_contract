@@ -56,65 +56,126 @@ When you run `sui client publish`, the `init` functions execute automatically. *
 - You will receive a `RewardMintCap` inside your wallet (`nft_app::reward_token::RewardMintCap`).
 - A `Publisher` object will be created and given to you.
 
-### Step-by-Step Initialization Commands
+### Step-by-Step Initialization Command (Unified PTB)
 
-You can execute these initialization steps directly from your terminal using the Sui CLI (`sui client call`). Alternatively, you can write a short TypeScript script using `@mysten/sui`.
+Best practice in Sui is to execute all configurations within a **single Programmable Transaction Block (PTB)** to ensure atomicity—either all configurations succeed, or none do. This prevents disjointed broken states.
 
-To follow along in the terminal, first export your newly created Package ID:
+To follow along in the terminal, first export the objects generated directly from your standard `sui client publish` output:
 ```bash
 export PACKAGE_ID="0xYourPackageID"
-export ADMIN_CAP="0xYourAdminCapID"
+export PUBLISHER_ID="0xYourPublisherObjectID"
+export MINT_CAP="0xYourRewardMintCapID"
 ```
 
-1. **Create the Collection (`mint::new_collection`)**:
-   Pass a name (string), your desired maximum supply (u64), the mint fee in MIST (u64), and a starting Royalty BPS (u16).
-   ```bash
-   sui client call --package $PACKAGE_ID --module mint --function new_collection \
-     --args "My NFT Collection" 10000 1000000000 500 \
-     --gas-budget 50000000
-   ```
-   *Result*: Spawns the central `MintConfig` shared object.
+### PTB Step 1: Core Foundation
+Run this to create your Collection and Royalty configurations. This command spawns the `AdminCap` which you will need for Step 2!
 
-2. **Setup the Royalty Transfer Policy (`royalty::setup_policy`)**:
-   Required before any trading or split logic can occur. It defines the base royalty constraint for the Sui network. Pass your `Publisher` object ID (from the initial publish transaction), the royalty amount in BPS (e.g., 500 for 5%), and a hard minimum mist fee (e.g., 0).
-   ```bash
-   export PUBLISHER_ID="0xYourPublisherObjectID"
+```bash
+sui client ptb \
+  --assign publisher @$PUBLISHER_ID \
+  \
+  --move-call $PACKAGE_ID::mint::new_collection '"My NFT Collection"' 10000u64 1000000000u64 500u16 \
+  \
+  --move-call $PACKAGE_ID::royalty::setup_policy publisher 500u16 0u64 \
+  \
+  --gas-budget 50000000
+```
+*Look at the output of this block and find the newly created `nft_app::mint::AdminCap`. Export it!*
 
-   sui client call --package $PACKAGE_ID --module royalty --function setup_policy \
-     --args $PUBLISHER_ID 500 0 \
-     --gas-budget 50000000
-   ```
-   *Result*: Spawns a Shared `TransferPolicy` and an Owned `TransferPolicyCap`.
+### PTB Step 2: Protocol Ecosystem
+Now that the `AdminCap` exists, export it alongside your MultiSig wallet signers:
 
-3. **Configure Multi-Wallet Royalties (`royalty::set_royalty_split`)** *(Optional but Recommended)*:
-   If you have a team, call this using the `AdminCap`, the `TransferPolicyCap` (from Step 2), and the new Collection ID (from Step 1). Pass an array of your team's Wallet addresses and an array of their shares (summing exactly to 10000).
-   ```bash
-   export POLICY_CAP="0xYourPolicyCapID"
-   export COLLECTION_ID="0xYourCollectionID"
+```bash
+export ADMIN_CAP="0xYourAdminCapID"
+# Replace these with real wallet addresses!
+export SIGNER_1="@0xYourActualWalletAddress1"
+export SIGNER_2="@0xYourActualWalletAddress2"
+```
 
-   sui client call --package $PACKAGE_ID --module royalty --function set_royalty_split \
-     --args $ADMIN_CAP $POLICY_CAP $COLLECTION_ID \
-     "[0xAddress1, 0xAddress2]" "[5000, 5000]" \
-     --gas-budget 50000000
-   ```
+Run the ecosystem wiring block:
+```bash
+sui client ptb \
+  --assign admin_cap @$ADMIN_CAP \
+  --assign publisher @$PUBLISHER_ID \
+  --assign mint_cap @$MINT_CAP \
+  \
+  --move-call $PACKAGE_ID::staking::setup_pool admin_cap 100u64 \
+  \
+  --move-call $PACKAGE_ID::reward_vault::init_vault admin_cap mint_cap 1000000000000u64 \
+  \
+  --move-call $PACKAGE_ID::marketplace::setup_marketplace admin_cap 250u16 30u64 \
+  \
+  --move-call $PACKAGE_ID::rental::setup_renting admin_cap publisher 100000000u64 500u16 \
+  \
+  --move-call $PACKAGE_ID::multisig_admin::create_and_share_multisig "vector[$SIGNER_1, $SIGNER_2]" 2u64 \
+  \
+  --gas-budget 100000000
+```
+*Result*: Everything is spawned and connected correctly resulting in Shared configurations for your Minting Protocol, Royalty Splitter, Active Staking Pool with an Autonomous Reward Vault, Marketplace, Rental Protocol, and an active `MultiSigAdminCap`.
 
-4. **Setup the Staking Pool (`staking::setup_pool`)**:
-   Pass your `AdminCap` and define the exact `reward_rate_per_epoch` (e.g., 100 NFTR per epoch).
-   ```bash
-   sui client call --package $PACKAGE_ID --module staking --function setup_pool \
-     --args $ADMIN_CAP 100 \
-     --gas-budget 50000000
-   ```
-   *Result*: Spawns the `StakingPool` shared object.
+### Step 3: Upgrade & Merging Rules
+The final foundational feature requires a manual call because its argument (`vector<UpgradeRule>`) is a custom object type struct which the `sui client ptb` parser restricts. We execute it via standard `call`:
 
-5. **Setup the Kiosk Upgrade Config (`upgrade::create_config`)**:
-   Pass the `AdminCap`, an empty vector `[]` (if you want to add `UpgradeRule` definitions later), the merge strategy number (0), and the `Merged` string.
-   ```bash
-   sui client call --package $PACKAGE_ID --module upgrade --function create_config \
-     --args $ADMIN_CAP "[]" 0 "Merged" \
-     --gas-budget 50000000
-   ```
-   *Result*: Spawns the `UpgradeConfig` shared object.
+```bash
+sui client ptb \
+  --assign admin_cap @$ADMIN_CAP \
+  \
+  --move-call 0x1::vector::empty "<$PACKAGE_ID::upgrade::UpgradeRule>" \
+  --assign empty_rules \
+  \
+  --move-call $PACKAGE_ID::upgrade::create_config admin_cap empty_rules 0u8 '"Merged"' \
+  \
+  --gas-budget 50000000
+```
 
-### Final Step: Wallet Ownership
-If you intend on launching the smart contract to function truly autonomously, or if you are running it through a multisig (like Snowflake), transfer the `AdminCap` to your multisig address so that individual developers cannot manipulate the core platform maliciously.
+---
+
+## 4. Optional / Separate Setup Routines
+
+Some complex setups are better managed through scripts or standalone configurations depending on the timing of your launch.
+
+### Dutch Auction / Whitelists (`dutch_auction::create_auction`)
+Auctions have short lifespans and unique targeting parameters. Run this whenever you are ready:
+```bash
+export COLLECTION_ID="0xYourCollectionID" # Derived from the PTB step!
+
+sui client call --package $PACKAGE_ID --module dutch_auction --function create_auction \
+  --args $ADMIN_CAP $COLLECTION_ID 2000000000 500000000 5 100 \
+  --gas-budget 50000000
+```
+
+### Commit/Reveal Meta Variables (Generates `VITE_COMMIT_REVEAL_CONFIG_ID`)
+Because `commit_reveal::create_config` requires passing a highly nested 3D array (`vector<vector<vector<u8>>>`), the cleanest way to execute this via terminal is by defining your traits as strict JSON strings first.
+
+```bash
+# 1. Define the variables as strict JSON strings
+# Notice the single quotes outside, double quotes inside.
+export TRAIT_KEYS='["Background", "Weapon"]'
+export TRAIT_POOL='[["Red", "Blue"], ["Sword", "Axe"]]'
+export REVEAL_DELAY=1
+
+# 2. Execute the call
+sui client call --package $PACKAGE_ID --module commit_reveal --function create_config \
+  --args $ADMIN_CAP $COLLECTION_ID "$TRAIT_POOL" "$TRAIT_KEYS" $REVEAL_DELAY \
+  --gas-budget 50000000
+```
+
+### Royalty Splits (`royalty::set_royalty_split`)
+If you have a multi-developer team and standard percentages you plan to maintain over time, add this directly to the PTB step above, or run loosely:
+```bash
+export COLLECTION_ID="0xYourCollectionID"
+export POLICY_CAP="0xYourPolicyCapID"
+
+sui client call --package $PACKAGE_ID --module royalty --function set_royalty_split \
+  --args $ADMIN_CAP $POLICY_CAP $COLLECTION_ID \
+  "[${SIGNER_1#@}, ${SIGNER_2#@}]" "[5000, 5000]" \
+  --gas-budget 50000000
+```
+
+---
+
+### Final Step: Security Governance Enforcement
+
+With your protocol completely deployed, configured, and bound. **Your final responsibility** for deploying completely decentralized architectures is to shift raw power. The `AdminCap` gives immediate bypass over security timelocks. 
+
+If this contract operates under full decentralization, you must lock or burn the raw `AdminCap` and only use the `MultiSigAdminCap` for proposing parameters using delayed timelocks globally.

@@ -46,6 +46,9 @@ module nft_app::rental {
     use nft_app::nft::SuiNFT;
     use nft_app::mint::AdminCap;
     use nft_app::events;
+    use nft_app::timelock::{Self, TimeLockConfig};
+    use nft_app::multisig_admin::{Self, MultiSigAdminCap};
+    use std::string;
 
     // ── Error Codes ───────────────────────────────────────────────────────────
 
@@ -75,8 +78,8 @@ module nft_app::rental {
         /// SUI price per epoch for renting any NFT in this collection.
         /// Individual listings can override this (see ListingInfo).
         default_price_per_epoch: u64,
-        /// Platform fee in bps, taken from each rental payment.
-        platform_fee_bps: u16,
+        /// Platform fee in bps, taken from each rental payment. Time-locked.
+        platform_fee_bps: TimeLockConfig<u16>,
         /// Accumulated platform fees, withdrawable by AdminCap.
         platform_treasury: Balance<SUI>,
     }
@@ -156,7 +159,7 @@ module nft_app::rental {
         let rental_policy = RentalPolicy {
             id:                      object::new(ctx),
             default_price_per_epoch,
-            platform_fee_bps,
+            platform_fee_bps:        timelock::new(platform_fee_bps, 3),
             platform_treasury:       balance::zero<SUI>(),
         };
 
@@ -245,19 +248,6 @@ module nft_app::rental {
     // ── Borrower: Rent ────────────────────────────────────────────────────────
 
     /// Borrow an NFT for `duration_epochs` epochs.
-    ///
-    /// The NFT is taken from the lender's kiosk using the ProtectedTP
-    /// (bypassing the royalty/lock rule — this is intentional for rentals)
-    /// and placed into a temporary escrow kiosk owned by this module.
-    ///
-    /// Wait — we don't actually move the NFT.  Instead, we follow the
-    /// "access token" pattern: the NFT stays in the lender's kiosk
-    /// (still locked), and the borrower receives a RentalAccessToken.
-    /// External contracts verify the token to grant access.
-    /// This avoids the complexity of escrow kiosks and is gas-efficient.
-    ///
-    /// Payment is split: platform fee goes to rental_policy.treasury,
-    /// lender fee goes to the lender directly as a Coin<SUI>.
     #[allow(lint(self_transfer))]
     public fun rent(
         lender_kiosk:    &mut Kiosk,
@@ -272,15 +262,16 @@ module nft_app::rental {
         let listing_key = ListingKey { nft_id };
 
         // Read listing data
-        {
+        let total_price = {
             let listing = dynamic_field::borrow<ListingKey, ListedForRent>(
                 kiosk::uid(lender_kiosk), listing_key,
             );
             assert!(std::option::is_none(&listing.active_rental), EActive);
             assert!(duration_epochs <= listing.max_duration, EDurationTooLong);
 
-            let total_price = listing.price_per_epoch * duration_epochs;
-            assert!(coin::value(&payment) >= total_price, EInsufficientPayment);
+            let total = listing.price_per_epoch * duration_epochs;
+            assert!(coin::value(&payment) >= total, EInsufficientPayment);
+            total
         };
 
         // Re-borrow mutably to record the rental
@@ -288,11 +279,12 @@ module nft_app::rental {
             kiosk::uid_mut(lender_kiosk), listing_key,
         );
 
-        let total_price = listing.price_per_epoch * duration_epochs;
-        let platform_fee = (total_price as u128) * (rental_policy.platform_fee_bps as u128)
-            / 10000u128;
-        let platform_fee = (platform_fee as u64);
-
+        let current_bps = timelock::current_value(&rental_policy.platform_fee_bps);
+        let platform_fee = if (current_bps > 0) {
+            ((total_price as u128) * (current_bps as u128) / 10000u128) as u64
+        } else {
+            0
+        };
 
         let borrower    = tx_context::sender(ctx);
         let start_epoch = tx_context::epoch(ctx);
@@ -341,15 +333,12 @@ module nft_app::rental {
 
     // ── Return / Reclaim ──────────────────────────────────────────────────────
 
-    /// Borrower returns the access token after or before expiry.
-    /// Clears the active_rental state on the listing.
     public fun return_rental(
         lender_kiosk:  &mut Kiosk,
         nft_id:        ID,
         access_token:  RentalAccessToken,
         ctx:           &mut TxContext,
     ) {
-        // Anyone can return — we validate token matches nft_id
         assert!(access_token.nft_id == nft_id, ENotBorrower);
 
         let listing_key = ListingKey { nft_id };
@@ -372,8 +361,6 @@ module nft_app::rental {
         );
     }
 
-    /// Lender can reclaim (force-end) a rental after it expires.
-    /// Used if the borrower abandons the access token.
     public fun reclaim_expired(
         kiosk:     &mut Kiosk,
         kiosk_cap: &KioskOwnerCap,
@@ -414,13 +401,52 @@ module nft_app::rental {
         coin::take(&mut rental_policy.platform_treasury, amount, ctx)
     }
 
-    public fun update_platform_fee_bps(
-        _cap:          &AdminCap,
-        rental_policy: &mut RentalPolicy,
-        new_bps:       u16,
+    // ── Time-Locked Admin Functions ───────────────────────────────────────────
+
+    /// Propose a new platform fee.
+    public fun propose_platform_fee(
+        _cap:    &AdminCap,
+        policy:  &mut RentalPolicy,
+        new_bps: u16,
+        ctx:     &mut TxContext,
     ) {
         assert!(new_bps <= MAX_PLATFORM_FEE_BPS, EPlatformFeeTooHigh);
-        rental_policy.platform_fee_bps = new_bps;
+        timelock::propose_change(&mut policy.platform_fee_bps, new_bps, ctx);
+    }
+
+    /// Execute the pending platform fee change.
+    public fun execute_platform_fee(
+        _cap:   &AdminCap,
+        policy: &mut RentalPolicy,
+        ctx:    &mut TxContext,
+    ) {
+        timelock::execute_change(&mut policy.platform_fee_bps, ctx);
+        events::emit_param_change_executed(
+            object::uid_to_address(&policy.id),
+            string::utf8(b"platform_fee_bps"),
+            tx_context::sender(ctx),
+            tx_context::epoch(ctx),
+        );
+    }
+
+    /// Propose platform fee change via decentralized MultiSig.
+    public fun propose_platform_fee_multisig(
+        multisig:    &mut MultiSigAdminCap,
+        proposal_id: ID,
+        policy:      &mut RentalPolicy,
+        new_bps:     u16,
+        ctx:         &mut TxContext,
+    ) {
+        multisig_admin::execute_set_rental_fee(multisig, proposal_id, new_bps, ctx);
+        assert!(new_bps <= MAX_PLATFORM_FEE_BPS, EPlatformFeeTooHigh);
+        timelock::propose_change(&mut policy.platform_fee_bps, new_bps, ctx);
+        events::emit_param_change_proposed(
+            object::uid_to_address(&policy.id),
+            string::utf8(b"platform_fee_bps"),
+            tx_context::epoch(ctx) + 3,
+            tx_context::sender(ctx),
+            tx_context::epoch(ctx),
+        );
     }
 
     // ── Access Token Read ─────────────────────────────────────────────────────

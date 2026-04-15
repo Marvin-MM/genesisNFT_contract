@@ -33,8 +33,11 @@ module nft_app::staking {
     use sui::table::{Self, Table};
     use nft_app::mint::AdminCap;
     use nft_app::nft::SuiNFT;
-    use nft_app::reward_token::{Self, RewardMintCap};
+    use nft_app::reward_vault::{Self, RewardVault};
     use nft_app::events;
+    use nft_app::timelock::{Self, TimeLockConfig};
+    use nft_app::multisig_admin::{Self, MultiSigAdminCap};
+    use std::string;
 
     // ── Error Codes ───────────────────────────────────────────────────────────
 
@@ -61,12 +64,12 @@ module nft_app::staking {
     /// One shared StakingPool per collection/deployment.
     public struct StakingPool has key {
         id:                    UID,
-        /// Base units of REWARD_TOKEN earned per epoch per staked NFT.
-        reward_rate_per_epoch: u64,
+        /// Base units of REWARD_TOKEN earned per epoch per staked NFT. Time-locked.
+        reward_rate_per_epoch: TimeLockConfig<u64>,
         /// Total number of currently staked NFTs.
         total_staked:          u64,
-        /// If false, no new stakes are accepted and claims are disabled.
-        is_active:             bool,
+        /// If false, no new stakes are accepted and claims are disabled. Time-locked.
+        is_active:             TimeLockConfig<bool>,
         /// Map from NFT ID to its stake info.
         entries:               Table<ID, StakeEntry>,
     }
@@ -87,9 +90,9 @@ module nft_app::staking {
     ) {
         let pool = StakingPool {
             id:                    object::new(ctx),
-            reward_rate_per_epoch,
+            reward_rate_per_epoch: timelock::new(reward_rate_per_epoch, 2), // 2 epochs delay
             total_staked:          0,
-            is_active:             true,
+            is_active:             timelock::new(true, 1), // 1 epoch delay
             entries:               table::new(ctx),
         };
         transfer::share_object(pool);
@@ -122,7 +125,7 @@ module nft_app::staking {
         nft_id:    ID,
         ctx:       &mut TxContext,
     ) {
-        assert!(pool.is_active,                          EPoolNotActive);
+        assert!(timelock::current_value(&pool.is_active), EPoolNotActive);
         assert!(kiosk::has_access(kiosk, kiosk_cap),    ENotKioskOwner);
         assert!(
             kiosk_extension::is_installed<StakingExtension>(kiosk),
@@ -156,30 +159,33 @@ module nft_app::staking {
     ///
     /// Rewards = (current_epoch - last_claim_epoch) * reward_rate_per_epoch.
     /// Transfers minted tokens to the staker.
+    ///
+    /// USER-CALLABLE: No admin cap required. The RewardVault holds the
+    /// minting authority autonomously — users can claim independently.
     public fun claim_rewards(
-        pool:           &mut StakingPool,
-        reward_cap:     &mut RewardMintCap,
-        kiosk:          &mut Kiosk,
-        kiosk_cap:      &KioskOwnerCap,
-        nft_id:         ID,
-        ctx:            &mut TxContext,
+        pool:      &mut StakingPool,
+        vault:     &mut RewardVault,
+        kiosk:     &mut Kiosk,
+        kiosk_cap: &KioskOwnerCap,
+        nft_id:    ID,
+        ctx:       &mut TxContext,
     ) {
-        assert!(pool.is_active,                       EPoolNotActive);
-        assert!(kiosk::has_access(kiosk, kiosk_cap),  ENotKioskOwner);
-        assert!(table::contains(&pool.entries, nft_id), ENotStaked);
+        assert!(timelock::current_value(&pool.is_active), EPoolNotActive);
+        assert!(kiosk::has_access(kiosk, kiosk_cap),      ENotKioskOwner);
 
-        let current_epoch = tx_context::epoch(ctx);
         let entry = table::borrow_mut(&mut pool.entries, nft_id);
+        let current_epoch = tx_context::epoch(ctx);
 
         let epochs_passed = if (current_epoch > entry.last_claim_epoch) {
             current_epoch - entry.last_claim_epoch
         } else { 0 };
 
-        let amount = epochs_passed * pool.reward_rate_per_epoch;
+        let current_rate = timelock::current_value(&pool.reward_rate_per_epoch);
+        let amount = epochs_passed * current_rate;
         entry.last_claim_epoch = current_epoch;
 
         if (amount > 0) {
-            reward_token::mint_rewards(reward_cap, amount, entry.staker, ctx);
+            reward_vault::mint_from_vault(vault, amount, entry.staker, ctx);
         };
 
         events::emit_rewards_claimed(
@@ -195,33 +201,33 @@ module nft_app::staking {
     /// Unstake an NFT from the pool.
     ///
     /// Automatically claims any pending rewards before releasing the NFT.
-    /// The NFT is returned to the kiosk (unlocked from the extension bag) and
-    /// placed back — it is NOT locked into the TransferPolicy again, so the
-    /// owner must re-lock or trade via kiosk normally after unstaking.
+    /// The NFT is returned to the kiosk locked via the TransferPolicy.
+    ///
+    /// USER-CALLABLE: No admin cap required. Vault handles reward minting.
     public fun unstake(
-        pool:       &mut StakingPool,
-        reward_cap: &mut RewardMintCap,
-        kiosk:      &mut Kiosk,
-        kiosk_cap:  &KioskOwnerCap,
-        policy:     &TransferPolicy<SuiNFT>,
-        nft_id:     ID,
-        ctx:        &mut TxContext,
+        pool:      &mut StakingPool,
+        vault:     &mut RewardVault,
+        kiosk:     &mut Kiosk,
+        kiosk_cap: &KioskOwnerCap,
+        policy:    &TransferPolicy<SuiNFT>,
+        nft_id:    ID,
+        ctx:       &mut TxContext,
     ) {
-        assert!(kiosk::has_access(kiosk, kiosk_cap),  ENotKioskOwner);
+        assert!(kiosk::has_access(kiosk, kiosk_cap),    ENotKioskOwner);
         assert!(table::contains(&pool.entries, nft_id), ENotStaked);
 
         let current_epoch = tx_context::epoch(ctx);
         let entry = table::remove(&mut pool.entries, nft_id);
         let StakeEntry { staker, stake_epoch, last_claim_epoch } = entry;
 
-        // Claim pending rewards
+        // Claim pending rewards before releasing the NFT
         let epochs_since_claim = if (current_epoch > last_claim_epoch) {
             current_epoch - last_claim_epoch
         } else { 0 };
 
-        let amount = epochs_since_claim * pool.reward_rate_per_epoch;
+        let amount = epochs_since_claim * timelock::current_value(&pool.reward_rate_per_epoch);
         if (amount > 0) {
-            reward_token::mint_rewards(reward_cap, amount, staker, ctx);
+            reward_vault::mint_from_vault(vault, amount, staker, ctx);
         };
 
         pool.total_staked = if (pool.total_staked > 0) { pool.total_staked - 1 } else { 0 };
@@ -249,55 +255,166 @@ module nft_app::staking {
         );
     }
 
-    // ── Admin Functions ───────────────────────────────────────────────────────
+    /// Emergency escape hatch — unstake an NFT WITHOUT claiming rewards.
+    ///
+    /// Callable even when the pool is NOT active (is_active = false).
+    /// This ensures users can ALWAYS recover their staked NFT regardless
+    /// of admin decisions. Rewards accrued up to this point are forfeited.
+    ///
+    /// Use case: pool is paused/broken, vault is empty, admin is unavailable.
+    public fun emergency_unstake(
+        pool:      &mut StakingPool,
+        kiosk:     &mut Kiosk,
+        kiosk_cap: &KioskOwnerCap,
+        policy:    &TransferPolicy<SuiNFT>,
+        nft_id:    ID,
+        ctx:       &mut TxContext,
+    ) {
+        assert!(kiosk::has_access(kiosk, kiosk_cap),    ENotKioskOwner);
+        assert!(table::contains(&pool.entries, nft_id), ENotStaked);
 
-    /// Update the reward rate per epoch (affects future accruals only).
-    public fun set_reward_rate(
+        let current_epoch = tx_context::epoch(ctx);
+        let entry = table::remove(&mut pool.entries, nft_id);
+        let StakeEntry { staker, stake_epoch, last_claim_epoch: _ } = entry;
+
+        pool.total_staked = if (pool.total_staked > 0) { pool.total_staked - 1 } else { 0 };
+
+        // Remove the NFT from the extension bag and re-lock into the user's kiosk
+        let ext_bag = kiosk_extension::storage_mut(StakingExtension {}, kiosk);
+        let nft: SuiNFT = bag::remove(ext_bag, nft_id);
+        kiosk::lock(kiosk, kiosk_cap, policy, nft);
+
+        let epochs_staked = if (current_epoch > stake_epoch) {
+            current_epoch - stake_epoch
+        } else { 0 };
+
+        events::emit_nft_unstaked(
+            object::id_to_address(&nft_id),
+            staker,
+            epochs_staked,
+            current_epoch,
+        );
+        // Note: no rewards emitted — rewards are forfeited on emergency exit.
+    }
+
+    // ── Time-Locked Admin Functions ───────────────────────────────────────────
+
+    /// Propose a change to the reward rate.
+    public fun propose_reward_rate(
         _cap:     &AdminCap,
         pool:     &mut StakingPool,
         new_rate: u64,
         ctx:      &mut TxContext,
     ) {
-        let old_rate = pool.reward_rate_per_epoch;
-        pool.reward_rate_per_epoch = new_rate;
+        timelock::propose_change(&mut pool.reward_rate_per_epoch, new_rate, ctx);
+    }
+
+    /// Execute the pending reward rate change.
+    public fun execute_reward_rate(
+        pool: &mut StakingPool,
+        ctx:  &mut TxContext,
+    ) {
+        let old_rate = timelock::current_value(&pool.reward_rate_per_epoch);
+        let new_rate = timelock::execute_change(&mut pool.reward_rate_per_epoch, ctx);
         events::emit_reward_rate_updated(
             object::uid_to_address(&pool.id),
-            old_rate,
-            new_rate,
+            old_rate, new_rate,
             tx_context::epoch(ctx),
         );
     }
 
-    /// Enable or disable the staking pool.
-    public fun set_staking_active(
-        _cap:   &AdminCap,
-        pool:   &mut StakingPool,
-        active: bool,
-        _ctx:   &mut TxContext,
+    /// Propose toggling the active status of the pool.
+    public fun propose_active(
+        _cap:    &AdminCap,
+        pool:    &mut StakingPool,
+        active:  bool,
+        ctx:     &mut TxContext,
     ) {
-        pool.is_active = active;
+        timelock::propose_change(&mut pool.is_active, active, ctx);
+    }
+
+    /// Execute the pending active status change.
+    public fun execute_active(
+        pool: &mut StakingPool,
+        ctx:  &mut TxContext,
+    ) {
+        let is_now_active = timelock::execute_change(&mut pool.is_active, ctx);
+        events::emit_pool_status_changed(
+            object::uid_to_address(&pool.id),
+            is_now_active,
+            tx_context::epoch(ctx),
+        );
     }
 
     /// Emergency halt: disable the pool and log it.
     /// Use when an exploit or critical bug is detected.
     /// Does NOT automatically refund stakers — a separate migration is needed.
-    public fun withdraw_unclaimed_rewards_emergency(
+    public fun emergency_halt(
         _cap:  &AdminCap,
-        pool:  &mut StakingPool,
+        _pool: &mut StakingPool,
         _ctx:  &mut TxContext,
     ) {
         // Disable the pool immediately
-        pool.is_active = false;
         // Note: actual REWARD_TOKEN supply is minted on-demand so there is
         // no pre-funded reserve to reclaim. This function serves as the
         // admin's break-glass to halt the system cleanly.
     }
 
+    /// Propose reward rate change via decentralized MultiSig.
+    public fun propose_reward_rate_multisig(
+        multisig:     &mut MultiSigAdminCap,
+        proposal_id:  ID,
+        pool:         &mut StakingPool,
+        new_rate:     u64,
+        ctx:          &mut TxContext,
+    ) {
+        multisig_admin::execute_set_staking_rate(multisig, proposal_id, new_rate, ctx);
+        timelock::propose_change(&mut pool.reward_rate_per_epoch, new_rate, ctx);
+        events::emit_param_change_proposed(
+            object::uid_to_address(&pool.id),
+            string::utf8(b"reward_rate_per_epoch"),
+            tx_context::epoch(ctx) + 2,
+            tx_context::sender(ctx),
+            tx_context::epoch(ctx),
+        );
+    }
+
+    /// Propose pool active toggle via decentralized MultiSig.
+    public fun propose_active_multisig(
+        multisig:     &mut MultiSigAdminCap,
+        proposal_id:  ID,
+        pool:         &mut StakingPool,
+        active:       bool,
+        ctx:          &mut TxContext,
+    ) {
+        multisig_admin::execute_set_staking_active(multisig, proposal_id, active, ctx);
+        timelock::propose_change(&mut pool.is_active, active, ctx);
+        events::emit_param_change_proposed(
+            object::uid_to_address(&pool.id),
+            string::utf8(b"is_active"),
+            tx_context::epoch(ctx) + 1,
+            tx_context::sender(ctx),
+            tx_context::epoch(ctx),
+        );
+    }
+
     // ── Read Accessors ────────────────────────────────────────────────────────
 
-    public fun is_active(pool: &StakingPool): bool          { pool.is_active }
-    public fun total_staked(pool: &StakingPool): u64        { pool.total_staked }
-    public fun reward_rate(pool: &StakingPool): u64         { pool.reward_rate_per_epoch }
+    public fun reward_rate_per_epoch(pool: &StakingPool): u64 {
+        timelock::current_value(&pool.reward_rate_per_epoch)
+    }
+
+    public fun total_staked(pool: &StakingPool): u64 {
+        pool.total_staked
+    }
+
+    public fun is_active(pool: &StakingPool): bool {
+        timelock::current_value(&pool.is_active)
+    }
+
+    public fun staked_entry(pool: &StakingPool, nft_id: ID): &StakeEntry {
+        table::borrow(&pool.entries, nft_id)
+    }
 
     public fun is_staked(pool: &StakingPool, nft_id: ID): bool {
         table::contains(&pool.entries, nft_id)

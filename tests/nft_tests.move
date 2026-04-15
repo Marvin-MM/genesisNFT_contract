@@ -96,7 +96,11 @@ module nft_app::nft_tests {
         ts::next_tx(&mut scenario, ADMIN);
         let mut config = ts::take_shared<MintConfig>(&scenario);
         let cap = ts::take_from_address<AdminCap>(&scenario, ADMIN);
-        mint::set_paused(&cap, &mut config, true, ts::ctx(&mut scenario));
+        mint::propose_paused(&cap, &mut config, true, ts::ctx(&mut scenario));
+        
+        ts::next_epoch(&mut scenario, ADMIN);
+        mint::execute_paused(&mut config, ts::ctx(&mut scenario));
+
         assert!(mint::is_paused(&config), 0);
 
         // Attempt mint — should abort ECollectionPaused
@@ -119,7 +123,12 @@ module nft_app::nft_tests {
         let cap    = ts::take_from_address<AdminCap>(&scenario, ADMIN);
         let mut config = ts::take_shared<MintConfig>(&scenario);
 
-        mint::set_mint_fee(&cap, &mut config, 500_000_000, ts::ctx(&mut scenario)); // 0.5 SUI
+        mint::propose_mint_fee(&cap, &mut config, 500_000_000, ts::ctx(&mut scenario)); // 0.5 SUI
+        
+        ts::next_epoch(&mut scenario, ADMIN);
+        ts::next_epoch(&mut scenario, ADMIN); // 2 epochs delay
+        mint::execute_mint_fee(&mut config, ts::ctx(&mut scenario));
+
         assert!(mint::mint_fee(&config) == 500_000_000, 0);
 
         ts::return_to_address(ADMIN, cap);
@@ -136,8 +145,8 @@ module nft_app::nft_tests {
         ts::next_tx(&mut scenario, ADMIN);
         let cap    = ts::take_from_address<AdminCap>(&scenario, ADMIN);
         let mut config = ts::take_shared<MintConfig>(&scenario);
-        // 100001 SUI > MAX_MINT_FEE
-        mint::set_mint_fee(&cap, &mut config, 100_001 * 1_000_000_000, ts::ctx(&mut scenario));
+        // 100001 SUI > MAX_MINT_FEE (halts at propose)
+        mint::propose_mint_fee(&cap, &mut config, 100_001 * 1_000_000_000, ts::ctx(&mut scenario));
 
         ts::return_to_address(ADMIN, cap);
         ts::return_shared(config);
@@ -153,10 +162,14 @@ module nft_app::nft_tests {
         let cap    = ts::take_from_address<AdminCap>(&scenario, ADMIN);
         let mut config = ts::take_shared<MintConfig>(&scenario);
 
-        mint::set_paused(&cap, &mut config, true, ts::ctx(&mut scenario));
+        mint::propose_paused(&cap, &mut config, true, ts::ctx(&mut scenario));
+        ts::next_epoch(&mut scenario, ADMIN);
+        mint::execute_paused(&mut config, ts::ctx(&mut scenario));
         assert!(mint::is_paused(&config), 0);
 
-        mint::set_paused(&cap, &mut config, false, ts::ctx(&mut scenario));
+        mint::propose_paused(&cap, &mut config, false, ts::ctx(&mut scenario));
+        ts::next_epoch(&mut scenario, ADMIN);
+        mint::execute_paused(&mut config, ts::ctx(&mut scenario));
         assert!(!mint::is_paused(&config), 0);
 
         ts::return_to_address(ADMIN, cap);
@@ -250,6 +263,112 @@ module nft_app::nft_tests {
         );
 
         ts::return_to_address(ADMIN, config);
+        ts::end(scenario);
+    }
+
+    // ── RewardVault Tests ─────────────────────────────────────────────────────
+    // Note: reward_token::init is a module initializer that runs only on publish.
+    // In test_scenario, module inits do NOT run automatically.
+    // These tests verify vault setup logic, fee reads, and pause/resume logic.
+    // Full stake→claim→vault integration requires a localnet integration test.
+
+    #[test]
+    fun test_reward_vault_init() {
+        use nft_app::reward_vault::{Self, RewardVault};
+        use nft_app::reward_token;
+
+        let mut scenario = ts::begin(ADMIN);
+        setup_collection(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let cap = ts::take_from_address<AdminCap>(&scenario, ADMIN);
+
+        // In unit tests, manually create a dummy RewardMintCap via test helper.
+        // reward_token exposes a #[test_only] create_for_testing function.
+        let mint_cap = reward_token::create_for_testing(ts::ctx(&mut scenario));
+
+        // Init vault with 10_000_000 NFTR max supply
+        reward_vault::init_vault(&cap, mint_cap, 10_000_000, ts::ctx(&mut scenario));
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let vault = ts::take_shared<RewardVault>(&scenario);
+        assert!(reward_vault::is_active(&vault), 0);
+        assert!(reward_vault::total_minted(&vault) == 0, 0);
+        assert!(reward_vault::max_total_supply(&vault) == 10_000_000, 0);
+
+        ts::return_shared(vault);
+        ts::return_to_address(ADMIN, cap);
+        ts::end(scenario);
+    }
+
+    #[test]
+    fun test_vault_can_be_paused_by_admin() {
+        use nft_app::reward_vault::{Self, RewardVault};
+        use nft_app::reward_token;
+
+        let mut scenario = ts::begin(ADMIN);
+        setup_collection(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let cap      = ts::take_from_address<AdminCap>(&scenario, ADMIN);
+        let mint_cap = reward_token::create_for_testing(ts::ctx(&mut scenario));
+        reward_vault::init_vault(&cap, mint_cap, 0, ts::ctx(&mut scenario));
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<RewardVault>(&scenario);
+        assert!(reward_vault::is_active(&vault), 0);
+
+        // Pause
+        reward_vault::set_vault_active(&cap, &mut vault, false, ts::ctx(&mut scenario));
+        assert!(!reward_vault::is_active(&vault), 0);
+
+        // Resume
+        reward_vault::set_vault_active(&cap, &mut vault, true, ts::ctx(&mut scenario));
+        assert!(reward_vault::is_active(&vault), 0);
+
+        ts::return_shared(vault);
+        ts::return_to_address(ADMIN, cap);
+        ts::end(scenario);
+    }
+
+    // ── Marketplace Tests ─────────────────────────────────────────────────────
+
+    #[test]
+    fun test_marketplace_setup() {
+        use nft_app::marketplace::{Self, MarketplaceConfig};
+
+        let mut scenario = ts::begin(ADMIN);
+        setup_collection(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let cap = ts::take_from_address<AdminCap>(&scenario, ADMIN);
+        // Setup marketplace: 2.5% platform fee, 30-epoch default expiry
+        marketplace::setup_marketplace(&cap, 250, 30, ts::ctx(&mut scenario));
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let market = ts::take_shared<MarketplaceConfig>(&scenario);
+        assert!(marketplace::platform_fee_bps(&market) == 250, 0);
+        assert!(marketplace::platform_treasury_balance(&market) == 0, 0);
+
+        ts::return_shared(market);
+        ts::return_to_address(ADMIN, cap);
+        ts::end(scenario);
+    }
+
+    #[test]
+    #[expected_failure(abort_code = 6, location = nft_app::marketplace)]
+    fun test_marketplace_fee_too_high_fails() {
+        use nft_app::marketplace;
+
+        let mut scenario = ts::begin(ADMIN);
+        setup_collection(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let cap = ts::take_from_address<AdminCap>(&scenario, ADMIN);
+        // 2001 bps > MAX_PLATFORM_FEE_BPS (2000)
+        marketplace::setup_marketplace(&cap, 2001, 30, ts::ctx(&mut scenario));
+
+        ts::return_to_address(ADMIN, cap);
         ts::end(scenario);
     }
 }

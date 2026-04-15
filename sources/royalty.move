@@ -261,9 +261,9 @@ module nft_app::royalty {
         policy_cap:  &TransferPolicyCap<SuiNFT>,
         policy:      &mut TransferPolicy<SuiNFT>,
         config:      &mut MintConfig,
-        new_bps:     u16,
         ctx:         &mut TxContext,
     ) {
+        let new_bps = mint::execute_royalty_bps(config, ctx);
         assert!(new_bps <= MAX_BPS, ERoyaltyTooHigh);
 
         let min_royalty_mist = {
@@ -275,8 +275,6 @@ module nft_app::royalty {
             amount_bps: new_bps,
             min_royalty_mist,
         });
-
-        mint::update_royalty_bps_field(config, new_bps, ctx);
     }
 
     public fun withdraw_royalties(
@@ -295,4 +293,95 @@ module nft_app::royalty {
     ): Coin<SUI> {
         transfer_policy::withdraw(policy, cap, std::option::some(amount), ctx)
     }
+
+    // ── Per-NFT Royalty Split Override ────────────────────────────────────────
+    //
+    // Any NFT owner may register a custom royalty split for their specific
+    // token, overriding the collection-level RoyaltySplitStore.
+    //
+    // Use-case: a creator mints an NFT, then sets a custom split so a
+    // collaborator receives a permanent share of secondary royalties.
+    //
+    // Security:
+    //  - Only the current NFT owner (proved by holding the Kiosk it lives in,
+    //    or by holding the NFT directly) can register an override.
+    //  - We use a simple ownership proof: the caller passes the SuiNFT by
+    //    immutable reference, which requires them to hold it.
+    //  - The override is keyed by NFT ID; duplicate registrations replace the.
+    //    previous override.
+
+    const EOverrideSplitMustSum: u64 = 10;
+    const EOverrideTooManyRecip: u64 = 11;
+    const EOverrideEmpty:        u64 = 12;
+
+    /// One registered per-NFT split override.  Shared so the royalty enforcer
+    /// can read it without knowing who the current owner is.
+    public struct NftRoyaltyOverride has key {
+        id:         UID,
+        nft_id:     ID,
+        recipients: vector<SplitRecipient>,
+    }
+
+    /// Register (or replace) a custom royalty split for a specific NFT.
+    /// The caller must hold the NFT (passed by reference as proof of ownership).
+    /// `shares_bps` must sum to 10000.
+    public fun set_nft_royalty_override(
+        nft:        &nft_app::nft::SuiNFT,
+        recipients: vector<address>,
+        shares_bps: vector<u16>,
+        ctx:        &mut TxContext,
+    ) {
+        let n = vector::length(&recipients);
+        assert!(n > 0,                    EOverrideEmpty);
+        assert!(n <= MAX_SPLIT_RECIPIENTS, EOverrideTooManyRecip);
+        assert!(vector::length(&shares_bps) == n, EOverrideSplitMustSum);
+
+        let mut sum = 0u32;
+        let mut i = 0u64;
+        while (i < n) {
+            let addr  = *vector::borrow(&recipients, i);
+            let share = *vector::borrow(&shares_bps, i);
+            assert!(addr != @0x0, ESplitZeroAddress);
+            sum = sum + (share as u32);
+            i = i + 1;
+        };
+        assert!(sum == 10000u32, EOverrideSplitMustSum);
+
+        let mut split_recs = vector::empty<SplitRecipient>();
+        let mut j = 0u64;
+        while (j < n) {
+            vector::push_back(&mut split_recs, SplitRecipient {
+                recipient: *vector::borrow(&recipients, j),
+                share_bps: *vector::borrow(&shares_bps, j),
+            });
+            j = j + 1;
+        };
+
+        let nft_addr = object::id_address(nft);
+        let override = NftRoyaltyOverride {
+            id:         object::new(ctx),
+            nft_id:     object::id(nft),
+            recipients: split_recs,
+        };
+        events::emit_royalty_override_set(
+            nft_addr,
+            tx_context::sender(ctx),
+            n,
+            tx_context::epoch(ctx),
+        );
+        // Shared so anyone can check it during royalty enforcement
+        transfer::share_object(override);
+    }
+
+    /// Read the recipients from an override (for frontend / royalty apply use).
+    public fun override_recipients(o: &NftRoyaltyOverride): &vector<SplitRecipient> {
+        &o.recipients
+    }
+
+    public fun override_nft_id(o: &NftRoyaltyOverride): ID {
+        o.nft_id
+    }
+
+    public fun split_recipient_addr(s: &SplitRecipient): address   { s.recipient }
+    public fun split_recipient_bps(s: &SplitRecipient): u16        { s.share_bps }
 }

@@ -45,6 +45,9 @@ module nft_app::mint {
     use sui::table::{Self, Table};
     use nft_app::nft::{Self, SuiNFT};
     use nft_app::events;
+    use nft_app::allowlist;
+    use nft_app::timelock::{Self, TimeLockConfig};
+    use nft_app::multisig_admin::{Self, MultiSigAdminCap};
 
     // ── Error Codes ───────────────────────────────────────────────────────────
 
@@ -59,6 +62,7 @@ module nft_app::mint {
     const EInvalidPhase:         u64 = 8;   // phase value not in {0,1,2}
     const EAllowlistNotEnabled:  u64 = 9;   // merkle root empty when phase==1
     const EAllowlistProofFailed: u64 = 10;  // Merkle proof invalid (Feature 3)
+    const ENotAuthorised:        u64 = 11;
 
     // ── Constants ─────────────────────────────────────────────────────────────
 
@@ -88,16 +92,14 @@ module nft_app::mint {
         max_supply:     u64,
         /// Number of NFTs minted so far. Monotonically increasing.
         minted_count:   u64,
-        /// Fee in MIST required per mint in public phase. Mutable by AdminCap.
-        mint_fee:       u64,
-        /// Accumulated mint fee revenue. Withdrawable only by AdminCap.
+        /// Fee per mint in MIST for the public phase. Time-locked.
+        mint_fee:       TimeLockConfig<u64>,
+        /// Revenue collected from minting.
         treasury:       Balance<SUI>,
-        /// When true, new mints are rejected. (Retained for backward compat;
-        /// the phase system supersedes this — phase 0 = paused.)
-        paused:         bool,
-        /// Royalty basis points stored here for event emission reference.
-        /// The actual enforcement lives in the TransferPolicy (royalty.move).
-        royalty_bps:    u16,
+        /// True: minting is completely halted. False: minting uses current_phase. Time-locked.
+        paused:         TimeLockConfig<bool>,
+        /// Base royalty BPS constraint (informational track for some features). Time-locked.
+        royalty_bps:    TimeLockConfig<u16>,
 
         // ── Feature 3: Mint Phases + Allowlist ────────────────────────────────
         /// Current minting phase: 0=paused, 1=allowlist, 2=public.
@@ -154,17 +156,17 @@ module nft_app::mint {
             name:          std::string::utf8(name),
             max_supply,
             minted_count:  0,
-            mint_fee:      mint_fee_mist,
+            mint_fee:      timelock::new(mint_fee_mist, 2), // 2 epochs delay
             treasury:      balance::zero<SUI>(),
-            paused:        false,
-            royalty_bps:   royalty_bps_initial,
+            paused:        timelock::new(false, 1),         // 1 epoch delay
+            royalty_bps:   timelock::new(royalty_bps_initial, 3), // 3 epochs delay
 
             // Phase defaults — 2 (public) for backward compatibility
             current_phase:            PHASE_PUBLIC,
             allowlist_price_mist:     mint_fee_mist,
             allowlist_merkle_root:    vector::empty(),
-            max_per_wallet_allowlist: 0,   // 0 = unlimited
-            max_per_wallet_public:    0,   // 0 = unlimited
+            max_per_wallet_allowlist: 5,   // 0 = unlimited
+            max_per_wallet_public:    10,   // 0 = unlimited
 
             wallet_mints: table::new(ctx),
         };
@@ -218,6 +220,7 @@ module nft_app::mint {
         ctx:           &mut TxContext,
     ) {
         // ── Phase Check ───────────────────────────────────────────────────────
+        assert!(!timelock::current_value(&config.paused), ECollectionPaused);
         assert!(config.current_phase != PHASE_PAUSED, ECollectionPaused);
         assert!(config.minted_count < config.max_supply,  EMaxSupplyReached);
         assert!(kiosk::has_access(kiosk, kiosk_cap),      ENotKioskOwner);
@@ -232,7 +235,7 @@ module nft_app::mint {
                 EAllowlistNotEnabled,
             );
             // Verify the Merkle proof using the allowlist module.
-            let valid = nft_app::allowlist::verify_proof(
+            let valid = allowlist::verify_proof(
                 &config.allowlist_merkle_root,
                 sender,
                 &merkle_proof,
@@ -254,7 +257,7 @@ module nft_app::mint {
                 assert!(minted < config.max_per_wallet_public, EWalletLimitReached);
             };
 
-            required_fee = config.mint_fee;
+            required_fee = timelock::current_value(&config.mint_fee);
         };
 
         assert!(coin::value(&payment) >= required_fee, EInsufficientFee);
@@ -410,53 +413,71 @@ module nft_app::mint {
         withdrawn
     }
 
-    /// Update the mint fee. Zero fee is allowed (free minting phase).
-    public fun set_mint_fee(
-        _cap:        &AdminCap,
+    // ── Time-Locked Admin Functions ───────────────────────────────────────────
+
+    /// Propose a new public mint fee using AdminCap (Deprecated path)
+    public fun propose_mint_fee(
+        cap:       &AdminCap,
+        config:    &mut MintConfig,
+        new_fee:   u64,
+        ctx:       &mut TxContext,
+    ) {
+        assert!(cap.collection_id == object::id(config), ENotAuthorised);
+        assert!(new_fee <= MAX_MINT_FEE, EFeeTooHigh);
+        timelock::propose_change(&mut config.mint_fee, new_fee, ctx);
+    }
+
+    /// Propose a new public mint fee via the decentralized MultiSig.
+    /// The MultiSig proposal with expected_fee must have been approved first.
+    public fun propose_mint_fee_multisig(
+        multisig:    &mut MultiSigAdminCap,
+        proposal_id: ID,
         config:      &mut MintConfig,
         new_fee:     u64,
         ctx:         &mut TxContext,
     ) {
+        multisig_admin::execute_update_mint_fee(multisig, proposal_id, new_fee, ctx);
         assert!(new_fee <= MAX_MINT_FEE, EFeeTooHigh);
-        let old_fee = config.mint_fee;
-        config.mint_fee = new_fee;
-        events::emit_mint_fee_updated(
-            object::uid_to_address(&config.id),
-            old_fee, new_fee,
-            tx_context::sender(ctx),
-        );
+        timelock::propose_change(&mut config.mint_fee, new_fee, ctx);
     }
 
-    /// Pause or unpause minting (sets phase 0 / restores to public).
-    /// Prefer set_phase() for full control.
-    public fun set_paused(
-        _cap:     &AdminCap,
-        config:   &mut MintConfig,
-        paused:   bool,
-        ctx:      &mut TxContext,
+    /// Execute the pending mint fee change. Anyone can call this once the delay epoch is reached.
+    public fun execute_mint_fee(
+        config: &mut MintConfig,
+        ctx:    &mut TxContext,
     ) {
-        let old_phase = config.current_phase;
-        if (paused) {
-            config.paused = true;
-            config.current_phase = PHASE_PAUSED;
-        } else {
-            config.paused = false;
-            config.current_phase = PHASE_PUBLIC;
-        };
-        events::emit_pause_toggled(
-            object::uid_to_address(&config.id),
-            paused,
-            tx_context::sender(ctx),
-        );
-        if (old_phase != config.current_phase) {
-            events::emit_phase_changed(
-                object::uid_to_address(&config.id),
-                old_phase,
-                config.current_phase,
-                tx_context::sender(ctx),
-                tx_context::epoch(ctx),
-            );
-        };
+        timelock::execute_change(&mut config.mint_fee, ctx);
+    }
+
+    /// Propose pausing or unpausing the mint entirely via AdminCap (Deprecated)
+    public fun propose_paused(
+        cap:       &AdminCap,
+        config:    &mut MintConfig,
+        is_paused: bool,
+        ctx:       &mut TxContext,
+    ) {
+        assert!(cap.collection_id == object::id(config), ENotAuthorised);
+        timelock::propose_change(&mut config.paused, is_paused, ctx);
+    }
+
+    /// Propose pausing or unpausing via MultiSig.
+    public fun propose_paused_multisig(
+        multisig:    &mut MultiSigAdminCap,
+        proposal_id: ID,
+        config:      &mut MintConfig,
+        is_paused:   bool,
+        ctx:         &mut TxContext,
+    ) {
+        multisig_admin::execute_set_paused(multisig, proposal_id, is_paused, ctx);
+        timelock::propose_change(&mut config.paused, is_paused, ctx);
+    }
+
+    /// Execute the pending pause status change.
+    public fun execute_paused(
+        config: &mut MintConfig,
+        ctx:    &mut TxContext,
+    ) {
+        timelock::execute_change(&mut config.paused, ctx);
     }
 
     // ── Feature 3: Phase Admin Functions ──────────────────────────────────────
@@ -471,7 +492,6 @@ module nft_app::mint {
         assert!(new_phase <= PHASE_PUBLIC, EInvalidPhase);
         let old_phase = config.current_phase;
         config.current_phase = new_phase;
-        config.paused = new_phase == PHASE_PAUSED;
         events::emit_phase_changed(
             object::uid_to_address(&config.id),
             old_phase,
@@ -532,30 +552,57 @@ module nft_app::mint {
 
     // ── Royalty Helper ────────────────────────────────────────────────────────
 
-    /// Update the informational royalty_bps field on MintConfig.
-    /// MUST be called in the same transaction as royalty::update_bps
-    /// to keep the two values in sync.
-    public(package) fun update_royalty_bps_field(
-        config:  &mut MintConfig,
-        new_bps: u16,
-        ctx:     &TxContext,
+    /// Propose a new royalty BPS constraint (Deprecated)
+    public fun propose_royalty_bps(
+        cap:       &AdminCap,
+        config:    &mut MintConfig,
+        new_bps:   u16,
+        ctx:       &mut TxContext,
     ) {
-        let old_bps = config.royalty_bps;
-        config.royalty_bps = new_bps;
+        assert!(cap.collection_id == object::id(config), ENotAuthorised);
+        timelock::propose_change(&mut config.royalty_bps, new_bps, ctx);
+    }
+
+    /// Propose a new royalty BPS via MultiSig.
+    public fun propose_royalty_bps_multisig(
+        multisig:    &mut MultiSigAdminCap,
+        proposal_id: ID,
+        config:      &mut MintConfig,
+        new_bps:     u16,
+        ctx:         &mut TxContext,
+    ) {
+        multisig_admin::execute_update_royalty_bps(multisig, proposal_id, new_bps, ctx);
+        timelock::propose_change(&mut config.royalty_bps, new_bps, ctx);
+    }
+
+    /// Execute the pending royalty BPS change.
+    public fun execute_royalty_bps(
+        config: &mut MintConfig,
+        ctx:    &mut TxContext,
+    ): u16 {
+        let old_bps = timelock::current_value(&config.royalty_bps);
+        let new_bps = timelock::execute_change(&mut config.royalty_bps, ctx);
         events::emit_royalty_bps_updated(
             object::uid_to_address(&config.id),
             old_bps, new_bps,
             tx_context::sender(ctx),
         );
+        new_bps
     }
 
     // ── Read Accessors ────────────────────────────────────────────────────────
 
     public fun max_supply(config: &MintConfig): u64      { config.max_supply }
     public fun minted_count(config: &MintConfig): u64    { config.minted_count }
-    public fun mint_fee(config: &MintConfig): u64        { config.mint_fee }
-    public fun is_paused(config: &MintConfig): bool      { config.paused }
-    public fun royalty_bps(config: &MintConfig): u16     { config.royalty_bps }
+    public fun mint_fee(config: &MintConfig): u64 {
+        timelock::current_value(&config.mint_fee)
+    }
+    public fun is_paused(config: &MintConfig): bool {
+        timelock::current_value(&config.paused)
+    }
+    public fun royalty_bps(config: &MintConfig): u16 {
+        timelock::current_value(&config.royalty_bps)
+    }
 
     public fun current_phase(config: &MintConfig): u8             { config.current_phase }
     public fun allowlist_price(config: &MintConfig): u64          { config.allowlist_price_mist }

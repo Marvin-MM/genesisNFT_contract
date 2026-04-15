@@ -29,8 +29,8 @@ module nft_app::reward_token {
     // ── Mint Authority Wrapper ─────────────────────────────────────────────────
 
     /// Thin wrapper around TreasuryCap that restricts minting to staking.move.
-    /// key-only: soulbound, cannot be stored in other objects without care.
-    public struct RewardMintCap has key {
+    /// `store` ability allows this to be stored inside the RewardVault shared object.
+    public struct RewardMintCap has key, store {
         id:          UID,
         treasury:    TreasuryCap<REWARD_TOKEN>,
     }
@@ -85,5 +85,26 @@ module nft_app::reward_token {
 
     public fun total_supply(cap: &RewardMintCap): u64 {
         coin::total_supply(&cap.treasury)
+    }
+
+    // ── Test Helpers ──────────────────────────────────────────────────────────
+
+    /// Creates a RewardMintCap for unit testing without requiring the real OTW.
+    /// REWARD_TOKEN has `drop` so it can be constructed freely in tests.
+    /// Only accessible from test modules (enforced by #[test_only]).
+    #[test_only]
+    #[allow(deprecated_usage)]
+    public fun create_for_testing(ctx: &mut TxContext): RewardMintCap {
+        let (treasury, metadata) = coin::create_currency<REWARD_TOKEN>(
+            REWARD_TOKEN {},
+            9,
+            b"SGR",
+            b"Sui Genesis Reward Token (test)",
+            b"Test only",
+            std::option::none(),
+            ctx,
+        );
+        transfer::public_share_object(metadata);
+        RewardMintCap { id: object::new(ctx), treasury }
     }
 }

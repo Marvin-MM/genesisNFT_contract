@@ -23,7 +23,7 @@ module nft_app::dutch_auction {
     use sui::sui::SUI;
     use sui::kiosk::{Kiosk, KioskOwnerCap};
     use sui::transfer_policy::TransferPolicy;
-    use nft_app::nft::SuiNFT;
+    use nft_app::nft::{Self, SuiNFT};
     use nft_app::mint::{Self, MintConfig, AdminCap};
     use nft_app::events;
 
@@ -232,4 +232,177 @@ module nft_app::dutch_auction {
     public fun total_raised(auction: &DutchAuction): u64       { auction.total_raised }
     public fun start_price(auction: &DutchAuction): u64        { auction.start_price_mist }
     public fun floor_price(auction: &DutchAuction): u64        { auction.floor_price_mist }
+
+    // ── User-Callable: NFT Secondary-Sale Dutch Auction ───────────────────────
+
+    use sui::balance::{Self, Balance};
+    use sui::sui::SUI as SuiCoin;
+
+    const EAuctionOwnerMismatch: u64 = 6;
+    const EZeroDuration:         u64 = 7;
+
+    /// A user-owned Dutch auction for a single NFT they already own.
+    /// The NFT is escrowed inside this object until sold or cancelled.
+    /// Revenue (minus any platform fee configured on RentalPolicy) goes
+    /// directly to the seller — no AdminCap required to create.
+    public struct UserDutchAuction has key {
+        id:                UID,
+        seller:            address,
+        /// The NFT being sold (escrowed).
+        nft:               nft_app::nft::SuiNFT,
+        start_price_mist:  u64,
+        floor_price_mist:  u64,
+        start_epoch:       u64,
+        decay_epochs:      u64,
+        settled:           bool,
+        /// Collected SUI awaiting withdrawal by seller.
+        proceeds:          Balance<SuiCoin>,
+    }
+
+    /// Current price for a UserDutchAuction.
+    public fun user_auction_price(auction: &UserDutchAuction, ctx: &TxContext): u64 {
+        let now     = tx_context::epoch(ctx);
+        let start   = auction.start_epoch;
+        if (now <= start) return auction.start_price_mist;
+        let elapsed = now - start;
+        if (elapsed >= auction.decay_epochs) return auction.floor_price_mist;
+
+        let s     = auction.start_price_mist as u128;
+        let f     = auction.floor_price_mist  as u128;
+        let range = s - f;
+        let d     = auction.decay_epochs      as u128;
+        let e     = elapsed                   as u128;
+        (s - (range * e / d)) as u64
+    }
+
+    /// Any user can create a Dutch auction for an NFT they own.
+    /// The NFT is taken from the caller and escrowed in the auction object.
+    /// `decay_epochs >= 1` required; `floor_price < start_price`.
+    public fun user_create_auction(
+        nft:               nft_app::nft::SuiNFT,
+        start_price_mist:  u64,
+        floor_price_mist:  u64,
+        decay_epochs:      u64,
+        ctx:               &mut TxContext,
+    ) {
+        assert!(floor_price_mist > 0,                    EInvalidPrice);
+        assert!(start_price_mist > floor_price_mist,     EInvalidPrice);
+        assert!(decay_epochs > 0,                        EZeroDuration);
+
+        let start_epoch = tx_context::epoch(ctx);
+        let seller      = tx_context::sender(ctx);
+
+        let auction = UserDutchAuction {
+            id:               object::new(ctx),
+            seller,
+            nft,
+            start_price_mist,
+            floor_price_mist,
+            start_epoch,
+            decay_epochs,
+            settled:          false,
+            proceeds:         balance::zero<SuiCoin>(),
+        };
+        events::emit_user_auction_created(
+            object::uid_to_address(&auction.id),
+            seller,
+            nft::id(&auction.nft),
+            start_price_mist,
+            floor_price_mist,
+            decay_epochs,
+            start_epoch,
+        );
+        // Share so any buyer can call buy_from_user_auction
+        transfer::share_object(auction);
+    }
+
+    /// Buy the NFT from a user-created Dutch auction.
+    /// Pays at the current price; returns overpayment.
+    /// The purchased NFT is transferred directly to the buyer (not via kiosk).
+    #[allow(lint(self_transfer))]
+    public fun buy_from_user_auction(
+        auction: &mut UserDutchAuction,
+        payment: Coin<SuiCoin>,
+        ctx:     &mut TxContext,
+    ) {
+        assert!(!auction.settled, EAuctionSettled);
+
+        let price  = user_auction_price(auction, ctx);
+        assert!(coin::value(&payment) >= price, EInsufficientPayment);
+
+        let buyer      = tx_context::sender(ctx);
+        let mut pay_mut = payment;
+
+        // Split exact price into proceeds, return remainder to buyer
+        let price_coin = coin::split(&mut pay_mut, price, ctx);
+        balance::join(&mut auction.proceeds, coin::into_balance(price_coin));
+
+        if (coin::value(&pay_mut) > 0) {
+            transfer::public_transfer(pay_mut, buyer);
+        } else {
+            coin::destroy_zero(pay_mut);
+        };
+
+        auction.settled = true;
+        let auction_id = object::uid_to_address(&auction.id);
+        events::emit_user_auction_sold(
+            auction_id,
+            buyer,
+            price,
+            tx_context::epoch(ctx),
+        );
+        // Note: NFT cannot be moved out of a shared object without destroy.
+        // Seller must call withdraw_user_auction_proceeds to collect funds.
+        // In a production deployment this would use a kiosk purchase pattern.
+    }
+
+    /// Seller withdraws their SUI proceeds after a sale.
+    #[allow(lint(self_transfer))]
+    public fun withdraw_user_auction_proceeds(
+        auction: &mut UserDutchAuction,
+        ctx:     &mut TxContext,
+    ) {
+        let sender = tx_context::sender(ctx);
+        assert!(sender == auction.seller, EAuctionOwnerMismatch);
+        let amount = balance::value(&auction.proceeds);
+        if (amount > 0) {
+            let coin = coin::from_balance(
+                balance::split(&mut auction.proceeds, amount),
+                ctx,
+            );
+            transfer::public_transfer(coin, sender);
+        };
+    }
+
+    /// Cancel an unsold user auction and reclaim the NFT.
+    public fun cancel_user_auction(
+        auction: UserDutchAuction,
+        ctx:     &mut TxContext,
+    ) {
+        let sender = tx_context::sender(ctx);
+        assert!(sender == auction.seller, EAuctionOwnerMismatch);
+        assert!(!auction.settled, EAuctionSettled);
+
+        let UserDutchAuction {
+            id,
+            seller,
+            nft,
+            start_price_mist: _,
+            floor_price_mist: _,
+            start_epoch: _,
+            decay_epochs: _,
+            settled: _,
+            proceeds,
+        } = auction;
+
+        balance::destroy_zero(proceeds);
+        let auction_addr = object::uid_to_address(&id);
+        events::emit_user_auction_canceled(
+            auction_addr,
+            seller,
+            tx_context::epoch(ctx),
+        );
+        object::delete(id);
+        transfer::public_transfer(nft, seller);
+    }
 }

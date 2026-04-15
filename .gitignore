@@ -3,3 +3,5 @@ traces/*
 .trace
 .coverage*
 Pub.*.toml
+test.log
+build.log

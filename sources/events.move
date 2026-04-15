@@ -272,6 +272,48 @@ module nft_app::events {
         epoch:     u64,
     }
 
+    public struct PoolStatusChanged has copy, drop {
+        pool_id:   address,
+        is_active: bool,
+        epoch:     u64,
+    }
+
+    // ── Marketplace ───────────────────────────────────────────────────────────
+
+    /// Emitted when a user lists an NFT for sale.
+    public struct NFTListedForSale has copy, drop {
+        nft_id:           address,
+        seller:           address,
+        price_mist:       u64,
+        expires_at_epoch: u64,
+        epoch:            u64,
+    }
+
+    /// Emitted when a seller cancels their marketplace listing.
+    public struct NFTListingCancelled has copy, drop {
+        nft_id:     address,
+        seller:     address,
+        epoch:      u64,
+    }
+
+    /// Emitted when an NFT is purchased from the marketplace.
+    public struct NFTPurchased has copy, drop {
+        nft_id:           address,
+        seller:           address,
+        buyer:            address,
+        price_mist:       u64,
+        platform_fee:     u64,
+        epoch:            u64,
+    }
+
+    /// Emitted when the admin withdraws accumulated platform fees.
+    public struct MarketplaceFeesWithdrawn has copy, drop {
+        marketplace_id: address,
+        amount:         u64,
+        recipient:      address,
+        epoch:          u64,
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // Constructor helpers — called by the other modules, not directly by users.
     // Using friend functions keeps emission logic centralised and testable.
@@ -462,5 +504,230 @@ module nft_app::events {
         pool_id: address, old_rate: u64, new_rate: u64, epoch: u64,
     ) {
         sui::event::emit(RewardRateUpdated { pool_id, old_rate, new_rate, epoch });
+    }
+
+    public(package) fun emit_pool_status_changed(
+        pool_id: address, is_active: bool, epoch: u64,
+    ) {
+        sui::event::emit(PoolStatusChanged { pool_id, is_active, epoch });
+    }
+
+    // ── Marketplace emitters ──────────────────────────────────────────────
+
+    public(package) fun emit_nft_listed_for_sale(
+        nft_id: address, seller: address, price_mist: u64,
+        expires_at_epoch: u64, epoch: u64,
+    ) {
+        sui::event::emit(NFTListedForSale { nft_id, seller, price_mist, expires_at_epoch, epoch });
+    }
+
+    public(package) fun emit_nft_listing_cancelled(
+        nft_id: address, seller: address, epoch: u64,
+    ) {
+        sui::event::emit(NFTListingCancelled { nft_id, seller, epoch });
+    }
+
+    public(package) fun emit_nft_purchased(
+        nft_id: address, seller: address, buyer: address,
+        price_mist: u64, platform_fee: u64, epoch: u64,
+    ) {
+        sui::event::emit(NFTPurchased { nft_id, seller, buyer, price_mist, platform_fee, epoch });
+    }
+
+    public(package) fun emit_marketplace_fees_withdrawn(
+        marketplace_id: address, amount: u64, recipient: address, epoch: u64,
+    ) {
+        sui::event::emit(MarketplaceFeesWithdrawn { marketplace_id, amount, recipient, epoch });
+    }
+
+    // ── Phase 2: Governance — MultiSig Events ─────────────────────────────────
+
+    /// Emitted when a signer creates a new governance proposal.
+    public struct MultiSigProposalCreated has copy, drop {
+        proposal_id: address,
+        proposer:    address,
+        epoch:       u64,
+    }
+
+    /// Emitted when a signer casts or retracts a vote.
+    public struct MultiSigVotedOn has copy, drop {
+        proposal_id: address,
+        voter:       address,
+        approved:    bool,
+        vote_count:  u64,
+        epoch:       u64,
+    }
+
+    /// Emitted when a proposal reaches threshold and is executed.
+    public struct MultiSigProposalExecuted has copy, drop {
+        proposal_id: address,
+        executor:    address,
+        epoch:       u64,
+    }
+
+    public(package) fun emit_multisig_proposal_created(
+        proposal_id: address, proposer: address, epoch: u64,
+    ) {
+        sui::event::emit(MultiSigProposalCreated { proposal_id, proposer, epoch });
+    }
+
+    public(package) fun emit_multisig_voted(
+        proposal_id: address, voter: address,
+        approved: bool, vote_count: u64, epoch: u64,
+    ) {
+        sui::event::emit(MultiSigVotedOn { proposal_id, voter, approved, vote_count, epoch });
+    }
+
+    public(package) fun emit_multisig_executed(
+        proposal_id: address, executor: address, epoch: u64,
+    ) {
+        sui::event::emit(MultiSigProposalExecuted { proposal_id, executor, epoch });
+    }
+
+    // ── Phase 2: Governance — TimeLock Events ─────────────────────────────────
+
+    /// Emitted when admin proposes a parameter change (starts the lock timer).
+    public struct ParameterChangeProposed has copy, drop {
+        /// ID of the config object being changed (e.g. MintConfig, StakingPool).
+        object_id:        address,
+        /// Human-readable parameter label (e.g. "mint_fee", "reward_rate").
+        param_name:       String,
+        execute_after_epoch: u64,
+        proposed_by:      address,
+        epoch:            u64,
+    }
+
+    /// Emitted when the time-lock expires and the change takes effect.
+    public struct ParameterChangeExecuted has copy, drop {
+        object_id:    address,
+        param_name:   String,
+        executed_by:  address,
+        epoch:        u64,
+    }
+
+    /// Emitted when a pending change is cancelled before execution.
+    public struct ParameterChangeCanceled has copy, drop {
+        object_id:    address,
+        param_name:   String,
+        canceled_by:  address,
+        epoch:        u64,
+    }
+
+    public(package) fun emit_param_change_proposed(
+        object_id: address, param_name: String,
+        execute_after_epoch: u64, proposed_by: address, epoch: u64,
+    ) {
+        sui::event::emit(ParameterChangeProposed {
+            object_id, param_name, execute_after_epoch, proposed_by, epoch,
+        });
+    }
+
+    public(package) fun emit_param_change_executed(
+        object_id: address, param_name: String, executed_by: address, epoch: u64,
+    ) {
+        sui::event::emit(ParameterChangeExecuted { object_id, param_name, executed_by, epoch });
+    }
+
+    public(package) fun emit_param_change_canceled(
+        object_id: address, param_name: String, canceled_by: address, epoch: u64,
+    ) {
+        sui::event::emit(ParameterChangeCanceled { object_id, param_name, canceled_by, epoch });
+    }
+
+    // ── Phase 2: Royalty Override Event ───────────────────────────────────────
+
+    /// Emitted when an NFT owner registers a custom royalty split.
+    public struct RoyaltySplitOverrideSet has copy, drop {
+        nft_id:            address,
+        owner:             address,
+        num_recipients:    u64,
+        epoch:             u64,
+    }
+
+    public(package) fun emit_royalty_override_set(
+        nft_id: address, owner: address, num_recipients: u64, epoch: u64,
+    ) {
+        sui::event::emit(RoyaltySplitOverrideSet { nft_id, owner, num_recipients, epoch });
+    }
+
+    // ── Phase 2: User Dutch Auction Events ────────────────────────────────────
+
+    /// Emitted when a user creates a secondary-market Dutch auction.
+    public struct UserAuctionCreated has copy, drop {
+        auction_id:       address,
+        seller:           address,
+        nft_id:           address,
+        start_price_mist: u64,
+        floor_price_mist: u64,
+        decay_epochs:     u64,
+        epoch:            u64,
+    }
+
+    /// Emitted when a buyer purchases from a user auction.
+    public struct UserAuctionSold has copy, drop {
+        auction_id:  address,
+        buyer:       address,
+        price_paid:  u64,
+        epoch:       u64,
+    }
+
+    /// Emitted when a seller cancels their user auction.
+    public struct UserAuctionCanceled has copy, drop {
+        auction_id: address,
+        seller:     address,
+        epoch:      u64,
+    }
+
+    public(package) fun emit_user_auction_created(
+        auction_id: address, seller: address, nft_id: address,
+        start_price_mist: u64, floor_price_mist: u64, decay_epochs: u64, epoch: u64,
+    ) {
+        sui::event::emit(UserAuctionCreated {
+            auction_id, seller, nft_id, start_price_mist, floor_price_mist, decay_epochs, epoch,
+        });
+    }
+
+    public(package) fun emit_user_auction_sold(
+        auction_id: address, buyer: address, price_paid: u64, epoch: u64,
+    ) {
+        sui::event::emit(UserAuctionSold { auction_id, buyer, price_paid, epoch });
+    }
+
+    public(package) fun emit_user_auction_canceled(
+        auction_id: address, seller: address, epoch: u64,
+    ) {
+        sui::event::emit(UserAuctionCanceled { auction_id, seller, epoch });
+    }
+
+    // ── Phase 3: Trait Locking Events ─────────────────────────────────────────
+
+    /// Emitted when a user locks one of their own traits.
+    public struct TraitLocked has copy, drop {
+        nft_id:      address,
+        trait_key:   String,
+        locked_by:   address,
+        unlock_after_epoch: u64,
+        epoch:       u64,
+    }
+
+    /// Emitted when a user unlocks a previously locked trait.
+    public struct TraitUnlocked has copy, drop {
+        nft_id:    address,
+        trait_key: String,
+        unlocked_by: address,
+        epoch:     u64,
+    }
+
+    public(package) fun emit_trait_locked(
+        nft_id: address, trait_key: String,
+        locked_by: address, unlock_after_epoch: u64, epoch: u64,
+    ) {
+        sui::event::emit(TraitLocked { nft_id, trait_key, locked_by, unlock_after_epoch, epoch });
+    }
+
+    public(package) fun emit_trait_unlocked(
+        nft_id: address, trait_key: String, unlocked_by: address, epoch: u64,
+    ) {
+        sui::event::emit(TraitUnlocked { nft_id, trait_key, unlocked_by, epoch });
     }
 }
